@@ -1,0 +1,11 @@
+*.obj
+*.o
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.log
+*.tmp
+mid/
+build/
+obj/
