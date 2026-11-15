@@ -56,6 +56,12 @@ static void** D3Vt(void* self) { return *(void***)self; }
 static HRESULT S_GetDesc(void* s, D3SURF_DESC8* d) { return ((HRESULT(__stdcall*)(void*, D3SURF_DESC8*))D3Vt(s)[8])(s, d); }
 static ULONG   S_Release(void* s)                  { return ((ULONG(__stdcall*)(void*))D3Vt(s)[2])(s); }
 static HRESULT D_GetBackBuffer(void* d, void** pbb){ return ((HRESULT(__stdcall*)(void*, UINT, UINT, void**))D3Vt(d)[16])(d, 0, 0, pbb); }
+// v11.8：设备丢失/复位检测（IDirect3DDevice8 槽 3 = TestCooperativeLevel）。
+//   复位（Alt-Tab、改分辨率、关卡切换重建后台缓冲）后缓存的纹理指针可能已失效，
+//   继续 LockRect/Draw 就是 GPF。每帧问一次，返回 DEVICELOST/DEVICENOTRESET 就作废纹理。
+#define D3DERR_DEVICELOST      0x88760868L
+#define D3DERR_DEVICENOTRESET  0x88760869L
+static HRESULT D_TestCoop(void* d) { return ((HRESULT(__stdcall*)(void*))D3Vt(d)[3])(d); }
 static HRESULT D_CreateTexture(void* d, UINT w, UINT h, UINT lv, DWORD usage, DWORD fmt, DWORD pool, void** ppt)
 { return ((HRESULT(__stdcall*)(void*, UINT, UINT, UINT, DWORD, DWORD, DWORD, void**))D3Vt(d)[20])(d, w, h, lv, usage, fmt, pool, ppt); }
 static HRESULT D_BeginScene(void* d) { return ((HRESULT(__stdcall*)(void*))D3Vt(d)[34])(d); }
@@ -1972,74 +1978,132 @@ static bool DrawSubtitleGuarded(void* dev, int scrW, int scrH)
     }
 }
 
-// ---------- Present hook ----------
+// ---------- Present hook（v11.8 重构：设备状态/屏幕尺寸/帧工作拆开 + SEH 兜底）----------
 typedef void(__thiscall* PFN_Present)(void* self, void* viewport);
 static PFN_Present g_origPresent = nullptr;
 static void* g_presentAddr = nullptr;
+static volatile LONG g_sehCount = 0;    // 本进程内被 SEH 拦下的异常次数
+
+// 最小化丢弃：**只清指针，不碰 std::wstring，也不 Release**。
+//   - 设备可能已销毁：对已释放设备调 Release 本身就会 GPF；
+//   - SEH 兜底路径不能碰 C++ 对象：异常可能正发生在 g_texText 内部。
+// 泄漏的只是一张纹理（每次设备重建最多一张），换稳定性。
+static void DropTexturePtrOnly()
+{
+    g_tex = nullptr;
+    g_texW = g_texH = g_texUW = g_texUH = 0;
+    g_texPx = 0;
+    g_texScrW = 0;
+}
+
+static void InvalidateTexture(const char* why)
+{
+    DropTexturePtrOnly();
+    g_texText.clear();
+    Log("[DEV] texture dropped (%s)\n", why ? why : "");
+}
+
+// 薄函数：设备对象若已释放，TestCooperativeLevel 会抛 AV，这里拦住并按「不可用」处理
+static bool DeviceUsable(void* dev)
+{
+    __try
+    {
+        if (!dev) return false;
+        HRESULT hr = D_TestCoop(dev);
+        if (hr == D3DERR_DEVICELOST || hr == D3DERR_DEVICENOTRESET) return false;
+        return true;   // D3DERR_INVALIDCALL 之类不拦，交给绘制路径的 SEH
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// 屏幕尺寸：先读 UD3DRenderDevice 的 +0x46B0/+0x46B4，非法再用后台缓冲描述
+static void PickScreenSize(void* self, void* dev, int* pw, int* ph)
+{
+    int w = 0, h = 0;
+    // Mok 的 .mok 用 this+0x46B0 / +0x46B4 当屏幕宽高（与 Present 同源结构）
+    // Steam 的 D3DDrv.dll 与 POL 的 md5 相同，偏移可确定复用；仍加合法性钳制
+    if (self)
+    {
+        w = (int)*(uint32_t*)((char*)self + 0x46B0);
+        h = (int)*(uint32_t*)((char*)self + 0x46B4);
+        if (!(w > 0 && w <= 4096 && h > 0 && h <= 4096)) { w = 0; h = 0; }
+    }
+    if ((w <= 0 || h <= 0) && dev)
+    {
+        void* bb = nullptr;
+        if (SUCCEEDED(D_GetBackBuffer(dev, &bb)) && bb)
+        {
+            D3SURF_DESC8 d8;
+            if (SUCCEEDED(S_GetDesc(bb, &d8))) { w = (int)d8.Width; h = (int)d8.Height; }
+            S_Release(bb);
+        }
+    }
+    *pw = w; *ph = h;
+}
+
+// 每帧：心跳 → 装钩子 → 消费节点事件 → 挂起/落盘 → 到期清理 → 设备检查 → 绘制
+static void RenderFrame(void* self)
+{
+    long long now = (long long)GetTickCount64();
+    static long long lastBeat = 0;
+    if (now - lastBeat > 2000)
+    {
+        lastBeat = now;
+        // demo 只在还没收到过真实字幕时兜底，否则会把真实字幕顶掉
+        if (g_text.empty() && !g_realSeen)
+        {
+#if DEMO_SUBTITLE_ID
+            DemoPush();
+#endif
+        }
+        Log("[PRES] text=%d len=%d px=%d real=%d\n",
+            (int)!g_text.empty(), (int)g_text.size(), g_fontPx, (int)g_realSeen.load());
+    }
+    EnsureEchelonProbes();
+    EnsureSndHook();
+    EnsureIatHooks();           // debug 开启时：给 SND/Core 的 IAT 打 LS0 读追踪
+    DrainNodeEvents();          // 采样节点事件（SND 线程产物）→ 主线程投喂
+    PumpPending(now);           // 挂起的下一条：当前到点/够时长就换上
+    DumpTick();                 // dump 挂起行：LS0 读到了/超时就落盘
+
+    if (g_text.empty()) return;
+    if (now - g_start_ms >= g_dur_ms || now < g_start_ms) { g_text.clear(); return; }
+
+    void* dev = self ? *(void**)((char*)self + 0x4684) : nullptr;
+    if (!dev) return;
+    if (dev != g_dev)                       // 设备对象换了 → 旧纹理一律作废
+    {
+        InvalidateTexture("new device");
+        g_dev = dev;
+        Log("[DEV] new device %p\n", dev);
+    }
+    if (!DeviceUsable(dev)) { DropTexturePtrOnly(); return; }   // 丢失/待复位：本帧不画
+
+    int scrW = 0, scrH = 0;
+    PickScreenSize(self, dev, &scrW, &scrH);
+    if (scrW > 0 && scrH > 0) DrawSubtitleGuarded(dev, scrW, scrH);
+}
+
+// 只有 POD 的薄包装：所有 C++ 对象都在 RenderFrame 里，这里只负责拦异常
+static void RenderFrameGuarded(void* self)
+{
+    __try { RenderFrame(self); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { InterlockedIncrement(&g_sehCount); }
+}
 
 static void __fastcall HookPresent(void* self, void* edxZ, void* viewport)
 {
     (void)edxZ;
-    // ========== 原函数之前：自绘字幕 ==========
+    RenderFrameGuarded(self);               // 我们的代码有 SEH 兜底，异常不冒到游戏
+    LONG n = InterlockedCompareExchange(&g_sehCount, 0, 0);
+    if (n)
     {
-        long long now = (long long)GetTickCount64();
-        static long long lastBeat = 0;
-        if (now - lastBeat > 2000)
+        static LONG reported = 0;
+        if (n != reported)
         {
-            lastBeat = now;
-            // demo 只在还没收到过真实字幕时兜底，否则会把真实字幕顶掉
-            if (g_text.empty() && !g_realSeen)
-            {
-#if DEMO_SUBTITLE_ID
-                DemoPush();
-#endif
-            }
-            Log("[PRES] text=%d len=%d px=%d real=%d\n",
-                (int)!g_text.empty(), (int)g_text.size(), g_fontPx, (int)g_realSeen.load());
-        }
-        EnsureEchelonProbes();
-        EnsureSndHook();
-        EnsureIatHooks();           // debug 开启时：给 SND/Core 的 IAT 打 LS0 读追踪
-        DrainNodeEvents();          // 采样节点事件（SND 线程产物）→ 主线程投喂
-        PumpPending(now);           // 挂起的下一条：当前到点/够时长就换上
-        DumpTick();                 // dump 挂起行：LS0 读到了/超时就落盘
-
-        if (!g_text.empty())
-        {
-            if (now - g_start_ms >= g_dur_ms || now < g_start_ms) g_text.clear();
-            else
-            {
-                void* dev = self ? *(void**)((char*)self + 0x4684) : nullptr;
-                if (dev)
-                {
-                    if (dev != g_dev)   // device 换了 → 旧纹理失效
-                    {
-                        if (g_tex) { T_Release(g_tex); g_tex = nullptr; g_texW = g_texH = 0; }
-                        g_dev = dev; g_texText.clear();
-                        Log("[DEV] new device %p\n", dev);
-                    }
-                    int scrW = 0, scrH = 0;
-                    // Mok 的 .mok 用 this+0x46B0 / +0x46B4 当屏幕宽高（与 Present 同源结构）
-                    // Steam 的 D3DDrv.dll 与 POL 的 md5 相同，偏移可确定复用；仍加合法性钳制
-                    if (self)
-                    {
-                        int w = (int)*(uint32_t*)((char*)self + 0x46B0);
-                        int h = (int)*(uint32_t*)((char*)self + 0x46B4);
-                        if (w > 0 && w <= 4096 && h > 0 && h <= 4096) { scrW = w; scrH = h; }
-                    }
-                    if (scrW <= 0 || scrH <= 0)
-                    {
-                        void* bb = nullptr;
-                        if (SUCCEEDED(D_GetBackBuffer(dev, &bb)) && bb)
-                        {
-                            D3SURF_DESC8 d8;
-                            if (SUCCEEDED(S_GetDesc(bb, &d8))) { scrW = (int)d8.Width; scrH = (int)d8.Height; }
-                            S_Release(bb);
-                        }
-                    }
-                    if (scrW > 0 && scrH > 0) DrawSubtitleGuarded(dev, scrW, scrH);
-                }
-            }
+            reported = n;
+            Log("[PRES] SEH caught (total=%ld) -> 纹理作废\n", n);
+            DropTexturePtrOnly();           // 只在异常处理之外动状态，避免二次崩溃
         }
     }
     g_origPresent(self, viewport);
@@ -2174,7 +2238,8 @@ static float SafeGetLenEvt(void* obj)
 // 最后统一加 `linger`（音频结束后无新字幕时继续停留，默认 1000ms）。
 static long long AudioDurMs(uint32_t ev, int handle)
 {
-    if (g_pfnGetLen && handle >= 0)
+    // v11.8：句柄合法性——实测句柄是 3 位数（90/136/591…），上界给足但仍拒绝野值
+    if (g_pfnGetLen && handle >= 0 && handle < (1 << 20))
     {
         float sec = SafeGetLen(handle);
         if (sec > 0.05f && sec < 60.0f) return (long long)(sec * 1000.0f + 0.5f);
@@ -2184,12 +2249,23 @@ static long long AudioDurMs(uint32_t ev, int handle)
     return 0;
 }
 
+// v11.8：时长统一钳制。探针给的值可能来自野句柄（很大/很小/负），
+// 直接拿去算 g_start_ms + g_dur_ms 会让字幕“永远不消失”或“立刻消失”。
+#define SUB_DUR_MIN_MS   600
+#define SUB_DUR_MAX_MS 60000
+static long long ClampDurMs(long long ms)
+{
+    if (ms < SUB_DUR_MIN_MS) ms = SUB_DUR_MIN_MS;
+    if (ms > SUB_DUR_MAX_MS) ms = SUB_DUR_MAX_MS;
+    return ms;
+}
+
 static long long FinalDurMs(uint32_t ev, const std::wstring& text, int handle)
 {
     long long d = AudioDurMs(ev, handle);
     if (d <= 0) d = SubDurMs(text, 0);
     d += g_cfg.lingerMs;
-    return d;
+    return ClampDurMs(d);
 }
 
 // 【payhead 探针，v10.5】§41 定案：a2[+8] 指向 16 字节「事件头」——
@@ -2799,7 +2875,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)
     {
         g_hInst = h;                 // SelfDir()/dump/字体/YAML 都以它所在目录为基准
         if (!g_log) g_log = fopen(LOG_NAME, "a");
-        Log("=== SC1Subtitle v11.7 present+tex+wrap+80pct+kind+nodeauth+time+lang ===\n");
+        Log("=== SC1Subtitle v11.8 present+tex+wrap+80pct+kind+nodeauth+time+lang+guard ===\n");
     }
     else if (reason == DLL_PROCESS_DETACH)
     {
