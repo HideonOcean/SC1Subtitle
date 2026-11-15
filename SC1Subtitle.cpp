@@ -30,6 +30,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <tlhelp32.h>
 #include <atomic>
 #include <string>
 #include <vector>
@@ -147,6 +148,7 @@ static const DWORD kTSSList[] = {
 
 #define FVF_XYZRHW_DIFFUSE_TEX1  (0x004 | 0x040 | 0x100)   /* = 0x144 */
 
+#define ASI_VERSION "1.2.0"   // 与 git tag 一致（v*.*.* 起，内部 11.x 编号停用）
 #define LOG_NAME "SC1Subtitle.log"
 // ⚠ 多线程：Log 会被 Present 线程、SND 采样钩子线程、游戏逻辑线程（SNDreq）并发调用。
 //   同一个 FILE* 并发 vfprintf/fflush = 未定义行为（堆破坏 → GPF）。
@@ -236,6 +238,105 @@ static std::wstring SelfDir()
     GetCurrentDirectoryW(MAX_PATH, cwd);
     lstrcpynW(g_selfDir, cwd, MAX_PATH);
     return std::wstring(g_selfDir);
+}
+
+// ===================== 崩溃抓取（v1.2.0）=====================
+// 目的：GPF 时留下「异常码 + 出错地址 + 寄存器 + 模块表 + minidump」，
+//       而不是只有 UE2 那个没有调用栈的 Critical Error 对话框。
+// 约束（崩溃时进程状态可能已损坏）：
+//   - dbghelp 在**正常帧**里加载好（不放在 DllMain / 不放在崩溃处理里，避免加载器锁死锁）；
+//   - 处理函数只用定长栈缓冲 + Win32 API，不构造 C++ 对象；
+//   - busy 标志 + SEH 双保险，写文件失败就算了，绝不递归崩溃。
+typedef BOOL (WINAPI *PFN_MiniDumpWriteDump)(HANDLE, DWORD, HANDLE, DWORD, void*, void*, void*);
+static PFN_MiniDumpWriteDump      g_pfnMiniDump = nullptr;
+static LPTOP_LEVEL_EXCEPTION_FILTER g_prevCrashFilter = nullptr;
+static volatile LONG g_crashBusy = 0;
+static char g_crashDirA[MAX_PATH] = {0};
+
+static void CrashWriteText(const char* path, EXCEPTION_POINTERS* ep)
+{
+    FILE* f = nullptr;
+    if (fopen_s(&f, path, "w") != 0 || !f) return;
+    const EXCEPTION_RECORD* er = ep ? ep->ExceptionRecord : nullptr;
+    fprintf(f, "=== SC1Subtitle crash report ===\n");
+    if (er)
+    {
+        fprintf(f, "exception code = %08lX\n", (unsigned long)er->ExceptionCode);
+        fprintf(f, "exception addr = %p\n", er->ExceptionAddress);
+        if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2)
+            fprintf(f, "access violation: %s at %p\n",
+                    er->ExceptionInformation[0] ? "write" : "read",
+                    (void*)er->ExceptionInformation[1]);
+    }
+    if (ep && ep->ContextRecord)
+    {
+        const CONTEXT* c = ep->ContextRecord;
+        fprintf(f, "EIP=%08lX ESP=%08lX EBP=%08lX\n",
+                (unsigned long)c->Eip, (unsigned long)c->Esp, (unsigned long)c->Ebp);
+        fprintf(f, "EAX=%08lX EBX=%08lX ECX=%08lX EDX=%08lX ESI=%08lX EDI=%08lX\n",
+                (unsigned long)c->Eax, (unsigned long)c->Ebx, (unsigned long)c->Ecx,
+                (unsigned long)c->Edx, (unsigned long)c->Esi, (unsigned long)c->Edi);
+    }
+    fprintf(f, "asi base = %p\n\nmodules:\n", (void*)g_hInst);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap != INVALID_HANDLE_VALUE)
+    {
+        MODULEENTRY32W me;
+        me.dwSize = sizeof(me);
+        for (BOOL ok = Module32FirstW(snap, &me); ok; ok = Module32NextW(snap, &me))
+        {
+            char name[MAX_PATH] = {0};
+            WideCharToMultiByte(CP_ACP, 0, me.szModule, -1, name, sizeof(name) - 1, nullptr, nullptr);
+            fprintf(f, "  %p %08lX %s\n", me.modBaseAddr, (unsigned long)me.modBaseSize, name);
+        }
+        CloseHandle(snap);
+    }
+    fclose(f);
+}
+
+static void CrashHandle(EXCEPTION_POINTERS* ep)
+{
+    char txt[MAX_PATH + 40], dmp[MAX_PATH + 40], ts[32];
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    _snprintf_s(ts, sizeof(ts), _TRUNCATE, "%04d%02d%02d_%02d%02d%02d",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    _snprintf_s(txt, sizeof(txt), _TRUNCATE, "%s\\SC1Subtitle_crash_%s.txt", g_crashDirA, ts);
+    _snprintf_s(dmp, sizeof(dmp), _TRUNCATE, "%s\\SC1Subtitle_crash_%s.dmp", g_crashDirA, ts);
+    __try
+    {
+        CrashWriteText(txt, ep);
+        if (g_pfnMiniDump)
+        {
+            HANDLE h = CreateFileA(dmp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+            if (h != INVALID_HANDLE_VALUE)
+            {
+                // 0x43 = MiniDumpNormal(0)|WithDataSegs(1)|WithIndirectlyReferencedMemory(64)
+                g_pfnMiniDump(GetCurrentProcess(), GetCurrentProcessId(), h, 0x43, ep, nullptr, nullptr);
+                CloseHandle(h);
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { }
+}
+
+static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep)
+{
+    if (InterlockedExchange(&g_crashBusy, 1) == 0) CrashHandle(ep);
+    if (g_prevCrashFilter) return g_prevCrashFilter(ep);   // 交还给之前的处理器（如引擎自己的）
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+// 由 RenderFrame 在正常帧里调用一次（不要在 DllMain 里 LoadLibrary）
+static void EnsureCrashHandler()
+{
+    if (g_prevCrashFilter) return;
+    std::wstring d = SelfDir();
+    WideCharToMultiByte(CP_ACP, 0, d.c_str(), -1, g_crashDirA, sizeof(g_crashDirA) - 1, nullptr, nullptr);
+    HMODULE dbg = LoadLibraryW(L"dbghelp.dll");
+    if (dbg) g_pfnMiniDump = (PFN_MiniDumpWriteDump)GetProcAddress(dbg, "MiniDumpWriteDump");
+    g_prevCrashFilter = SetUnhandledExceptionFilter(CrashFilter);
+    Log("[CRASH] handler ready (minidump=%s dir=%s)\n", g_pfnMiniDump ? "yes" : "no", g_crashDirA);
 }
 
 // ---- TTF/OTF name 表：取家族名（nameID 1，回退 nameID 4）----
@@ -1215,17 +1316,18 @@ static void PatchModuleIatSafe(HMODULE m)
 static void EnsureIatHooks()
 {
     if (!g_cfg.debugDump) return;
-    static bool done[4] = { false, false, false, false };
+    static HMODULE seen[4] = { nullptr, nullptr, nullptr, nullptr };
     static const wchar_t* mods[4] = {
         L"SNDDSound3DDLL_VBR.dll", L"SNDext_VBR.dll", L"SNDdbgV.dll", L"Core.dll"
     };
     for (int i = 0; i < 4; ++i)
     {
-        if (done[i]) continue;
         HMODULE m = GetModuleHandleW(mods[i]);
-        if (!m) continue;
+        if (!m || m == seen[i]) continue;          // 没加载 / 还是同一个模块
+        if (seen[i])                                // v1.2.0：模块被卸载重载 → 旧 IAT 补丁已失效，重打
+            Log("[IAT] %ls reloaded %p -> %p, re-patch\n", mods[i], (void*)seen[i], (void*)m);
+        seen[i] = m;
         PatchModuleIatSafe(m);
-        done[i] = true;
         Log("[IAT] patched %ls (LS0 offset tracking)\n", mods[i]);
     }
 }
@@ -2059,6 +2161,7 @@ static void RenderFrame(void* self)
         Log("[PRES] text=%d len=%d px=%d real=%d\n",
             (int)!g_text.empty(), (int)g_text.size(), g_fontPx, (int)g_realSeen.load());
     }
+    EnsureCrashHandler();       // 崩溃抓取（正常帧里加载 dbghelp）
     EnsureEchelonProbes();
     EnsureSndHook();
     EnsureIatHooks();           // debug 开启时：给 SND/Core 的 IAT 打 LS0 读追踪
@@ -2875,7 +2978,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)
     {
         g_hInst = h;                 // SelfDir()/dump/字体/YAML 都以它所在目录为基准
         if (!g_log) g_log = fopen(LOG_NAME, "a");
-        Log("=== SC1Subtitle v11.8 present+tex+wrap+80pct+kind+nodeauth+time+lang+guard ===\n");
+        Log("=== SC1Subtitle v" ASI_VERSION " present+tex+wrap+80pct+kind+nodeauth+time+lang+guard ===\n");
     }
     else if (reason == DLL_PROCESS_DETACH)
     {
