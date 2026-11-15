@@ -14,7 +14,7 @@
 | `this` | `UD3DRenderDevice*` |
 | device | `*(void**)((char*)this + 0x4684)`（Present 自己的代码就是这么取，槽 0x3C/4 = 15 = `Present`） |
 | 屏幕宽高 | `*(uint32_t*)(this + 0x46B0)` / `+0x46B4` |
-| 字幕数据 | `Subtitles.pol` 形态：`Play_xxx<TAB>译文`（本插件改用 `HUD.int [SubTitle]`，键=`scene<<16｜row`） |
+| 字幕数据 | `Subtitles.pol` 形态：`Play_xxx<TAB>译文`（本插件改用 `HUD.<Language> [SubTitle]`，键=`scene<<16｜row`） |
 
 **v4 为什么全无显示（两个硬错，勿再犯）**：
 1. `IDirect3D8` vtable **只有 16 项**，`CreateDevice` = **槽 15**；旧代码用 16（越界）⇒ 钩子永不触发。
@@ -58,7 +58,7 @@ cmd //c "D:\Code_GL\SCSC\tool\SC1Subtitle\build_asi.bat"
    - 加载器 `dinput8.dll`（Ultimate-ASI-Loader v10.0.2 x86，源在 `tool/SC1AudioDump/dinput8.dll`）
    - **`SC1Subtitle\ChangBanDianSong-16-SC.ttf`**（外挂字幕字体，16px 规格；放 `system/SC1Subtitle/` 子目录）
      —— 游戏内文本用的是另一份 `ChangBanDianSong-12.ttf`，已烘焙进 `.u`，不需要部署。
-   - **`SC1Subtitle\SC1Subtitle.yaml`**（v11.4 渲染参数，放在字体同目录；`key=value`）：
+   - **`SC1Subtitle\SC1Subtitle.yaml`**（v11.7 渲染参数，放在字体同目录；`key=value`）：
      ```
      font=ChangBanDianSong-16-SC.ttf   # 同目录字体文件；也接受绝对路径/已安装家族名
      size=12                            # 480p 画布字号（实际 = size × min(屏宽/640, 屏高/480)）
@@ -87,7 +87,8 @@ cmd //c "D:\Code_GL\SCSC\tool\SC1Subtitle\build_asi.bat"
 
 | 行 | 含义 |
 |---|---|
-| `[TAB] loaded 3692/3692 from …` | `[SubTitle]` 表载入正常 |
+| `[TAB] language=chs file=…\LOCALIZATION\HUD.chs` | v11.7：按 ini 的 `[Engine.Engine] Language=` 选文件 |
+| `[TAB] loaded 3692/3692 from …` | `[SubTitle]` 表载入正常（`0/0` = 文件没读到/编码不对） |
 | `[HKS] Present hooked …E390 (D3DDrv base …)` | **关键**：Present 钩子已挂；RVA 应恰为 `0xE390` |
 | `[HKS] lSendSoundRequest hooked …` | **字幕 ID 正源**已挂（SND 声音请求） |
 | `[HKS] fGetLengthSoundRequest = …` | 时长探针导出已取到（只用于 `[LEN]` 诊断） |
@@ -113,7 +114,7 @@ cmd //c "D:\Code_GL\SCSC\tool\SC1Subtitle\build_asi.bat"
 | `[FEED] drop stale id=…` | 挂起超 1200ms 已丢弃 |
 | `[FEED] miss id=589824` | 表里本就没有该键（0x09 组全是「（无译文）」占位），正常 |
 | `[LEN] id=… scene=… row=… sec=…` | **诊断**：组头声音的真实秒数（离线比对 MAPS.LM0 用） |
-| `=== SC1Subtitle v11.6 present+tex+wrap+80pct+kind+nodeauth+time ===` | 横幅；版本不符=二进制没换 |
+| `=== SC1Subtitle v11.7 present+tex+wrap+80pct+kind+nodeauth+time+lang ===` | 横幅；版本不符=二进制没换 |
 | `[CFG] … yaml=1 font=… size=… transparency=…% (alpha=…) talk=… speech=… linger=…ms line_height=… debug=… face=…` | YAML 已读；`face` 应等于 TTF 家族名 |
 | `[DUMP] <路径> (debug=1)` | 本局新建的 `dump_N.csv`；`debug=0` 时无文件 |
 | `[DUMP] CreateDirectory fail / write fail` | dump 目录或文件写不了（不再静默） |
@@ -123,6 +124,7 @@ cmd //c "D:\Code_GL\SCSC\tool\SC1Subtitle\build_asi.bat"
 | `[SNDreq] story-skip …` | 剧情句的 a2[0] 已不再采信（只留轨迹），字幕等 `[NODE]` |
 | `[SNDreq] dedup …` | 节点已给过同一 scene 的真句，SNDreq 兜底被丢弃 |
 | `[+0001234]` 行首 | v11.6 起每行日志带相对毫秒时间戳 |
+| `[TAB] open fail err=… lang=…` | v11.7：ini 语言与 `LOCALIZATION\HUD.*` 都不匹配 |
 | `[FEED] hit … src=exact type=talk` | 来源分类：`type=talk/speech` |
 
 ## 五、字幕 ID 正源

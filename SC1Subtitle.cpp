@@ -22,7 +22,7 @@
 //
 // 不依赖 D3DX8.dll（那要额外随包分发），只用 d3d8 + gdi32 + user32。
 //
-// 字幕数据：内置 [SubTitle] 表（System/LOCALIZATION/HUD.int）；演示 demo=6029413。
+// 字幕数据：运行时读 [SubTitle] 表（System/LOCALIZATION/HUD.<Language>，v11.7 起按 ini 语言选）；演示 demo=6029413。
 // 字体文件位置：系统已装 或 <exe 路径>\ChangBanDianSong-12.ttf（需先 AddFontResourceEx）
 //
 // 构建：build_asi.bat（无需额外 SDK）
@@ -573,6 +573,81 @@ static std::unordered_map<uint32_t, unsigned> g_sceneCursor;           // scene 
 // 组头兜底表：scene -> (最小有效 row, 对应字幕 id)；只用于日志统计 fallback scenes=N。
 // v10.4 起实际投喂走 g_sceneIds 轮转（见 LoadSubtitleTable 末尾与 HookSendSoundRequest）。
 static std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> g_firstRow;
+
+// ---------- 文本读取（v11.7）----------
+// 支持 UTF-16LE/BE（带 BOM）、UTF-8、ANSI；以前只按 UTF-16LE 硬解，换编码就整表读空。
+static std::wstring LoadTextFileW(const std::wstring& path)
+{
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return std::wstring();
+    DWORD sz = GetFileSize(h, nullptr);
+    if (sz == 0 || sz > 16u * 1024 * 1024) { CloseHandle(h); return std::wstring(); }
+    std::vector<char> raw(sz);
+    DWORD rd = 0;
+    BOOL ok = ReadFile(h, raw.data(), sz, &rd, nullptr);
+    CloseHandle(h);
+    if (!ok || rd == 0) return std::wstring();
+
+    const unsigned char* p = (const unsigned char*)raw.data();
+    if (rd >= 2 && p[0] == 0xFF && p[1] == 0xFE)
+        return std::wstring((const wchar_t*)(p + 2), (rd - 2) / 2);
+    if (rd >= 2 && p[0] == 0xFE && p[1] == 0xFF)
+    {
+        std::wstring out((rd - 2) / 2, L'\0');
+        for (size_t i = 0; i < out.size(); ++i)
+            out[i] = (wchar_t)((p[2 + i * 2] << 8) | p[3 + i * 2]);
+        return out;
+    }
+    // 无 BOM：先按 UTF-8 严格解，失败再按 ANSI
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), (int)rd, nullptr, 0);
+    UINT cp = CP_UTF8;
+    if (n <= 0) { cp = CP_ACP; n = MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)rd, nullptr, 0); }
+    if (n <= 0) return std::wstring();
+    std::wstring out((size_t)n, L'\0');
+    MultiByteToWideChar(cp, 0, raw.data(), (int)rd, &out[0], n);
+    return out;
+}
+
+// ---------- 语言扩展名（v11.7）----------
+// 游戏按 [Engine.Engine] Language=<ext> 去读 Localization\HUD.<ext>；
+// 以前插件写死 HUD.int，切成 Language=chs（文件为 *.chs）后就整表读不到 → 字幕全没了。
+// 只认 [Engine.Engine] 这一节（[Editor.EditorEngine] 也有 Language=None，不能误取）。
+static std::wstring IniLanguage()
+{
+    std::wstring self = SelfDir();
+    const wchar_t* files[2] = { L"\\SplinterCell.ini", L"\\Default.ini" };
+    for (int fi = 0; fi < 2; ++fi)
+    {
+        std::wstring text = LoadTextFileW(self + files[fi]);
+        if (text.empty()) continue;
+        bool inSec = false;
+        size_t pos = 0;
+        while (pos < text.size())
+        {
+            size_t eol = text.find(L'\n', pos);
+            std::wstring line = text.substr(pos, eol == std::wstring::npos ? std::wstring::npos : eol - pos);
+            if (!line.empty() && line.back() == L'\r') line.pop_back();
+            pos = (eol == std::wstring::npos) ? text.size() : eol + 1;
+            std::wstring t = TrimW(line);
+            if (t.empty() || t[0] == L';') continue;
+            if (t[0] == L'[' && t[t.size() - 1] == L']')
+            {
+                inSec = (_wcsicmp(t.c_str(), L"[Engine.Engine]") == 0);
+                continue;
+            }
+            if (!inSec) continue;
+            size_t eq = t.find(L'=');
+            if (eq == std::wstring::npos) continue;
+            std::wstring k = TrimW(t.substr(0, eq)), v = TrimW(t.substr(eq + 1));
+            if (_wcsicmp(k.c_str(), L"Language") == 0 && !v.empty()
+                && _wcsicmp(v.c_str(), L"None") != 0)
+                return v;
+        }
+    }
+    return std::wstring();
+}
+
 static void LoadSubtitleTable()
 {
     // 以 ASI 所在目录为第一基准（= <游戏根>\system），再试 cwd / 游戏根。
@@ -585,33 +660,50 @@ static void LoadSubtitleTable()
     if (self.size() > 7 && self.substr(self.size() - 7) == L"\\system")
         bases.push_back(self.substr(0, self.size() - 7));
 
+    // v11.7：按 ini 的 Language 选文件，再回退 .chs / .int，最后目录里任意 HUD.*
+    std::wstring lang = IniLanguage();
+    std::vector<std::wstring> names;
+    if (!lang.empty()) names.push_back(L"HUD." + lang);
+    if (_wcsicmp(lang.c_str(), L"chs") != 0) names.push_back(L"HUD.chs");
+    if (_wcsicmp(lang.c_str(), L"int") != 0) names.push_back(L"HUD.int");
+
     HANDLE h = INVALID_HANDLE_VALUE;
     std::wstring path;
-    for (auto& b : bases)
+    for (size_t bi = 0; bi < bases.size() && h == INVALID_HANDLE_VALUE; ++bi)
     {
-        std::wstring c1 = b + L"\\LOCALIZATION\\HUD.int";
-        std::wstring c2 = b + L"\\System\\LOCALIZATION\\HUD.int";
-        if (h == INVALID_HANDLE_VALUE)
+        for (size_t ni = 0; ni < names.size() && h == INVALID_HANDLE_VALUE; ++ni)
         {
+            std::wstring c1 = bases[bi] + L"\\LOCALIZATION\\" + names[ni];
+            std::wstring c2 = bases[bi] + L"\\System\\LOCALIZATION\\" + names[ni];
             h = CreateFileW(c1.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                             OPEN_EXISTING, 0, nullptr);
-            if (h != INVALID_HANDLE_VALUE) path = c1;
-        }
-        if (h == INVALID_HANDLE_VALUE)
-        {
+            if (h != INVALID_HANDLE_VALUE) { path = c1; break; }
             h = CreateFileW(c2.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                             OPEN_EXISTING, 0, nullptr);
-            if (h != INVALID_HANDLE_VALUE) path = c2;
+            if (h != INVALID_HANDLE_VALUE) { path = c2; break; }
         }
-        if (h != INVALID_HANDLE_VALUE) break;
     }
-    if (h == INVALID_HANDLE_VALUE) { Log("[TAB] open fail err=%u\n", GetLastError()); return; }
-    DWORD sz = GetFileSize(h, nullptr);
-    std::vector<char> raw(sz + 2, 0);
-    DWORD rd = 0;
-    ReadFile(h, raw.data(), sz, &rd, nullptr);
+    if (h == INVALID_HANDLE_VALUE)        // 最后兜底：目录里任意 HUD.*
+    {
+        for (size_t bi = 0; bi < bases.size() && h == INVALID_HANDLE_VALUE; ++bi)
+        {
+            WIN32_FIND_DATAW fd = {0};
+            std::wstring pat = bases[bi] + L"\\LOCALIZATION\\HUD.*";
+            HANDLE f = FindFirstFileW(pat.c_str(), &fd);
+            if (f == INVALID_HANDLE_VALUE) continue;
+            FindClose(f);
+            std::wstring c = bases[bi] + L"\\LOCALIZATION\\" + fd.cFileName;
+            h = CreateFileW(c.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, 0, nullptr);
+            if (h != INVALID_HANDLE_VALUE) path = c;
+        }
+    }
+    if (h == INVALID_HANDLE_VALUE) { Log("[TAB] open fail err=%u lang=%ls\n", GetLastError(),
+                                        lang.empty() ? L"(none)" : lang.c_str()); return; }
     CloseHandle(h);
-    std::wstring text((const wchar_t*)raw.data(), rd / 2);
+    std::wstring text = LoadTextFileW(path);
+    if (text.empty()) { Log("[TAB] empty %ls\n", path.c_str()); return; }
+    Log("[TAB] language=%ls file=%ls\n", lang.empty() ? L"(none)" : lang.c_str(), path.c_str());
     size_t sec = text.find(L"[SubTitle]");
     if (sec == std::wstring::npos) { Log("[TAB] no [SubTitle]\n"); return; }
     size_t pos = sec + 10, n = 0;
@@ -2707,7 +2799,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)
     {
         g_hInst = h;                 // SelfDir()/dump/字体/YAML 都以它所在目录为基准
         if (!g_log) g_log = fopen(LOG_NAME, "a");
-        Log("=== SC1Subtitle v11.6 present+tex+wrap+80pct+kind+nodeauth+time ===\n");
+        Log("=== SC1Subtitle v11.7 present+tex+wrap+80pct+kind+nodeauth+time+lang ===\n");
     }
     else if (reason == DLL_PROCESS_DETACH)
     {
