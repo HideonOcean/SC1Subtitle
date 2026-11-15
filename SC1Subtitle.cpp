@@ -147,12 +147,17 @@ static const DWORD kTSSList[] = {
 //   SRWLOCK 可静态初始化（SRWLOCK_INIT），不需要 DllMain 里额外初始化。
 static SRWLOCK   g_logLock = SRWLOCK_INIT;
 static FILE*     g_log = nullptr;
+static long long g_logT0 = 0;      // 首次写日志的时刻（v11.6：每行前缀 [+毫秒]）
 static void Log(const char* fmt, ...)
 {
     AcquireSRWLockExclusive(&g_logLock);
     if (!g_log) g_log = fopen(LOG_NAME, "a");
     if (g_log)
     {
+        long long now = (long long)GetTickCount64();
+        if (!g_logT0) g_logT0 = now;
+        // v11.6：没有时间戳就无法判断「SND 请求时刻 vs 实际播放时刻」，每行加 [+ms]
+        fprintf(g_log, "[+%07lld] ", now - g_logT0);
         va_list ap; va_start(ap, fmt);
         vfprintf(g_log, fmt, ap);
         va_end(ap);
@@ -711,6 +716,7 @@ static bool         g_pendOn  = false;
 static bool         g_pendFb  = false;
 static long long    g_pendDur = 0;
 static const char*  g_pendType = "unknown";   // talk / speech（静态字面量，无需拷贝）
+static const char*  g_pendSrc  = "unknown";   // node / sndreq
 
 static long long SubDurMs(const std::wstring& t, float seconds)
 {
@@ -734,32 +740,37 @@ static uint32_t BytesForId(uint32_t ev)
     return 0;
 }
 
-static void DumpLine(uint32_t id, const std::wstring& text, const char* type);
+static void DumpLine(uint32_t id, const std::wstring& text, const char* type,
+                     const char* src = "unknown");
 static void DumpTick();
 static void EnsureIatHooks();
 
 // 真正切换显示内容 —— 唯一入口（typeTag = talk / speech）
 static void ApplySubtitle(uint32_t id, const std::wstring& text, long long durMs,
                           bool isReal, bool isFallback,
-                          const char* typeTag = "unknown")
+                          const char* typeTag = "unknown",
+                          const char* src = "unknown")
 {
     g_text = text;
     g_dur_ms = durMs;
     g_start_ms = (long long)GetTickCount64();
     if (isReal) g_realSeen = true;
     g_dirty = true;                 // 同长度不同字也要重建
-    Log("[FEED] %s id=%u dur=%d len=%d src=%s type=%s\n",
+    // 注意：这里的 via=exact/fallback 表示"句子来源精度"，与 dump 的 src 列
+    //      （node/sndreq = 事件来源）不是一回事，刻意用不同字段名避免混淆。
+    Log("[FEED] %s id=%u dur=%d len=%d via=%s from=%s type=%s\n",
         isReal ? "hit" : "demo", id, (int)g_dur_ms, (int)g_text.size(),
-        isFallback ? "fallback" : "exact", typeTag);
+        isFallback ? "fallback" : "exact", src, typeTag);
 #if SC1SUB_DUMP
     if (isReal)
-        DumpLine(id, text, typeTag);
+        DumpLine(id, text, typeTag, src);
 #endif
 }
 
 // 仲裁后投喂（exact = 表里查到的具体句；isFallback = 组头兜底）
 static void PushText(uint32_t id, const std::wstring& text, long long durMs,
-                     bool isReal, bool isFallback, const char* typeTag = "unknown")
+                     bool isReal, bool isFallback, const char* typeTag = "unknown",
+                     const char* src = "unknown")
 {
     if (text.empty()) return;
     long long now = (long long)GetTickCount64();
@@ -779,7 +790,7 @@ static void PushText(uint32_t id, const std::wstring& text, long long durMs,
     if (!showing)
     {
         g_pendOn = false;                       // 屏上空的：挂起项已无意义
-        ApplySubtitle(id, text, durMs, isReal, isFallback, typeTag);
+        ApplySubtitle(id, text, durMs, isReal, isFallback, typeTag, src);
         return;
     }
 
@@ -789,6 +800,7 @@ static void PushText(uint32_t id, const std::wstring& text, long long durMs,
     {
         g_pendText = text; g_pendId = id; g_pendAt = now;
         g_pendOn = true;  g_pendFb = isFallback; g_pendType = typeTag; g_pendDur = durMs;
+        g_pendSrc = src;
         if (isReal) g_realSeen = true;
         static unsigned nQ = 0;
         if (++nQ % 20 == 1)
@@ -798,7 +810,7 @@ static void PushText(uint32_t id, const std::wstring& text, long long durMs,
 
     // C. 已够最短时长 → 允许替换
     g_pendOn = false;
-    ApplySubtitle(id, text, durMs, isReal, isFallback, typeTag);
+    ApplySubtitle(id, text, durMs, isReal, isFallback, typeTag, src);
 }
 
 // 【精确句专用通道，v10.9】采样节点正源给的是**确定的这一句**，优先级高于一切。
@@ -807,7 +819,7 @@ static void PushText(uint32_t id, const std::wstring& text, long long durMs,
 //       被挂起甚至超时丢弃，屏上就一直错着。
 // 所以精确句：① 直接替换（不受 SUB_MIN_MS 约束）；② 顺带清掉挂起项。
 static void PushTextExact(uint32_t id, const std::wstring& text, long long durMs,
-                          const char* typeTag = "unknown")
+                          const char* typeTag = "unknown", const char* src = "unknown")
 {
     if (text.empty()) return;
     if (!g_text.empty() && text == g_text)
@@ -816,19 +828,25 @@ static void PushTextExact(uint32_t id, const std::wstring& text, long long durMs
         return;                       // 同一句在屏上，不重定时
     }
     g_pendOn = false;
-    ApplySubtitle(id, text, durMs, true, false, typeTag);
+    ApplySubtitle(id, text, durMs, true, false, typeTag, src);
 }
 
-// ===================== dump/dump_N.csv（v11.3）+ LS0 偏移追踪 =====================
-// 用户口径（2026-11-11）：
+// ===================== dump/dump_N.csv（v11.6）+ LS0 音频段追踪 =====================
+// 用户口径：
 //   - 每次启动新建一个 dump_N.csv（N 从 1 递增，已存在的跳过）；不再跨启动去重；
-//   - 列：字幕ID, 文本, 类型(speech/talk), 音频流+偏移；音频拿不到写 (NULL)；
+//   - 列：id,text,type,audio,t_ms,audio_ms,src
+//       t_ms      = 这条字幕被投喂的时刻（相对 dump 起始，毫秒）
+//       audio_ms  = 认领到的音频段起始时刻（相对 dump 起始；无音频为空）
+//       src       = node（采样节点正源）/ sndreq（SND 请求兜底）/ unknown
 //   - YAML `debug: false` 关闭（默认开）。
 //
-// 音频列来自运行时 .LS0 读：给 SND*.dll / Core.dll 的 KERNEL32 IAT 打钩，
-// 收录 CreateFile → SetFilePointer → ReadFile 链，记下最近一次 LS0 读的 (文件, 偏移)。
-// 字幕行先挂起最多 1.5s，等它之后的 LS0 读到了再落盘（"行先到、读后到"是常态）。
-// 呼喝预载在 MAPS.SM0 时没有 LS0 读 → 该列就是 (NULL)（诚实结果）。
+// v11.6 两个关键修正：
+//   1) **音频配对按段序号 1:1**：LS0 的每次 ReadFile 先按偏移合并成"段"，字幕行按到达顺序
+//      认领「自己时刻之后最早的一段未用音频」。旧规则（只记最近一次读、先挂起先拿）会让
+//      错句抢走音频、真句写成 (NULL)。
+//   2) **正文观点写入 dump**：t_ms/audio_ms 两列直接回答"字幕请求时刻 vs 实际读音频时刻"
+//      谁先谁后，不必再从没有时间戳的日志里猜。
+// 呼喝预载在 MAPS.SM0 时没有 LS0 读 → 音频列就是 (NULL)（诚实结果）。
 static std::wstring g_dumpPath;
 static CRITICAL_SECTION g_dumpLock;
 static bool         g_dumpLockInit = false;
@@ -840,6 +858,7 @@ struct DumpPending
     uint32_t     id = 0;
     std::wstring text;
     const char*  type = "unknown";
+    const char*  src  = "unknown";   // node / sndreq / unknown
     long long    tick = 0;
 };
 #define DUMP_PENDING_MAX 4
@@ -848,16 +867,55 @@ static int          g_dumpPendHead = 0;
 static int          g_dumpPendCount = 0;
 
 // ---------- LS0 读追踪（只记 .LS0；SS0 是环境层，按 §7c 不绑）----------
-struct LsMark
+// v11.6：不再「只记最近一次读」。改为**按到达顺序的音频段队列**：
+//   - 同一文件、偏移连续（off <= last.off + last.len + 64）的 Read 视为同一段的续读 → 合并；
+//   - dump 配对改成按段序号 1:1：每一行认领「本行时刻之后最早的一段未被认领的音频」。
+//   旧规则（只要最近一次读、先挂起的行先拿）会让错句抢走音频、真句反而 (NULL)。
+struct LsSeg
 {
     char file[160];
     unsigned long long off;
-    long long tick;
-    unsigned long long seq;
-    unsigned long long consumedSeq;
+    unsigned long long len;
+    long long tick;                 // 段起始时间
+    unsigned long long seq;         // 段序号（1 起）
+    bool used;                      // 已被某一行认领
 };
+#define LS_SEG_MAX 128
+static LsSeg   g_lsSeg[LS_SEG_MAX];
+static int     g_lsSegCount = 0;
+static unsigned long long g_lsSegSeq = 0;
 static SRWLOCK g_ls0Lock = SRWLOCK_INIT;
-static LsMark  g_lastLs0 = { {0}, 0, 0, 0, 0 };
+
+static void PushLsSeg(const char* file, unsigned long long off, unsigned long long len)
+{
+    AcquireSRWLockExclusive(&g_ls0Lock);
+    long long now = (long long)GetTickCount64();
+    if (g_lsSegCount > 0)
+    {
+        LsSeg& last = g_lsSeg[g_lsSegCount - 1];
+        if (_stricmp(last.file, file ? file : "") == 0 && off >= last.off
+            && off <= last.off + last.len + 64)
+        {
+            if (off + len > last.off + last.len) last.len = off + len - last.off;   // 续读
+            ReleaseSRWLockExclusive(&g_ls0Lock);
+            return;
+        }
+    }
+    LsSeg s;
+    strncpy_s(s.file, file ? file : "", _TRUNCATE);
+    s.off = off;
+    s.len = len;
+    s.tick = now;
+    s.seq = ++g_lsSegSeq;
+    s.used = false;
+    if (g_lsSegCount == LS_SEG_MAX)             // 丢最旧的一段
+    {
+        memmove(&g_lsSeg[0], &g_lsSeg[1], sizeof(LsSeg) * (LS_SEG_MAX - 1));
+        --g_lsSegCount;
+    }
+    g_lsSeg[g_lsSegCount++] = s;
+    ReleaseSRWLockExclusive(&g_ls0Lock);
+}
 
 struct LsHandle { HANDLE h; char file[160]; unsigned long pos; };
 #define MAX_LS_HANDLES 32
@@ -921,16 +979,6 @@ static bool FindLsLocked(HANDLE h, int* idx)
     for (LONG i = 0; i < g_lsn; ++i)
         if (g_ls[i].h == h) { if (idx) *idx = (int)i; return true; }
     return false;
-}
-
-static void SetLastLs0(const char* file, unsigned long long off)
-{
-    AcquireSRWLockExclusive(&g_ls0Lock);
-    strncpy_s(g_lastLs0.file, file ? file : "", _TRUNCATE);
-    g_lastLs0.off = off;
-    g_lastLs0.tick = (long long)GetTickCount64();
-    ++g_lastLs0.seq;
-    ReleaseSRWLockExclusive(&g_ls0Lock);
 }
 
 // ---------- KERNEL32 IAT 钩子（只用于 LS0 偏移采集）----------
@@ -997,12 +1045,12 @@ static BOOL WINAPI HookReadFile(HANDLE h, LPVOID buf, DWORD sz, LPDWORD read, LP
     DWORD got = read ? *read : (ok ? sz : 0);
     if (tracked && got > 0)
     {
-        SetLastLs0(file, off);
+        PushLsSeg(file, off, got);
         AcquireSRWLockExclusive(&g_lsLock);
         if (FindLsLocked(h, &idx) && !ovl) g_ls[idx].pos = (unsigned long)(off + got);
         ReleaseSRWLockExclusive(&g_lsLock);
         static volatile LONG nLsLog = 0;
-        if (InterlockedIncrement(&nLsLog) <= 5)
+        if (InterlockedIncrement(&nLsLog) <= 40)     // v11.6：5 → 40，便于核对时间线
             Log("[LS0] read %s +%llu size=%u\n", file, off, got);
     }
     return ok;
@@ -1111,37 +1159,46 @@ static void CsvAppendA(std::string& out, const char* s)
     out += '"';
 }
 
-static bool PendingAudio(long long lineTick, char* out, size_t outSz, unsigned long long* readSeq)
+// v11.6：段序号 1:1 认领。
+//   行 A 认领「A 时刻之后最早的一段未用音频」，行 B 只能拿更晚的一段——顺序天然对齐。
+//   允许 300ms 的提前量（引擎可能先读后报字幕）。
+static bool PendingAudio(long long lineTick, char* out, size_t outSz,
+                         unsigned long long* segSeq, long long* segTick)
 {
     if (outSz) out[0] = 0;
-    if (readSeq) *readSeq = 0;
-    AcquireSRWLockShared(&g_ls0Lock);
-    bool ok = g_lastLs0.file[0] && g_lastLs0.tick >= lineTick - 500
-              && g_lastLs0.seq != g_lastLs0.consumedSeq;   // 一条 LS0 读只配一行
-    if (ok)
+    if (segSeq) *segSeq = 0;
+    if (segTick) *segTick = 0;
+    bool ok = false;
+    AcquireSRWLockExclusive(&g_ls0Lock);
+    for (int i = 0; i < g_lsSegCount; ++i)
     {
-        const char* base = g_lastLs0.file;
-        for (const char* p = g_lastLs0.file; *p; ++p)
+        LsSeg& s = g_lsSeg[i];
+        if (s.used || !s.file[0]) continue;
+        if (s.tick < lineTick - 300) continue;          // 早于本行太多 → 属于前一行
+        if (s.tick > lineTick + 1500) break;            // 还没到 → 继续等（Flush 超时兜底）
+        s.used = true;
+        const char* base = s.file;
+        for (const char* p = s.file; *p; ++p)
             if (*p == '\\' || *p == '/') base = p + 1;
-        _snprintf_s(out, outSz, _TRUNCATE, "%s+%llu", base, g_lastLs0.off);
-        if (readSeq) *readSeq = g_lastLs0.seq;
+        _snprintf_s(out, outSz, _TRUNCATE, "%s+%llu", base, s.off);
+        if (segSeq) *segSeq = s.seq;
+        if (segTick) *segTick = s.tick;
+        ok = true;
+        break;
     }
-    ReleaseSRWLockShared(&g_ls0Lock);
+    ReleaseSRWLockExclusive(&g_ls0Lock);
     return ok;
 }
 
-static void ConsumeLs0(unsigned long long readSeq)
-{
-    if (!readSeq) return;
-    AcquireSRWLockExclusive(&g_ls0Lock);
-    if (g_lastLs0.seq == readSeq) g_lastLs0.consumedSeq = readSeq;
-    ReleaseSRWLockExclusive(&g_ls0Lock);
-}
+static long long g_dumpT0 = 0;   // dump 起始时刻（t_ms / audio_ms 的相对基准）
 
-static bool WriteRowLocked(uint32_t id, const std::wstring& text, const char* type, const char* audio)
+// v11.6 新列：t_ms（字幕行时刻）、audio_ms（认领到的音频段时刻）、src（node/sndreq/unknown）
+static bool WriteRowLocked(uint32_t id, const std::wstring& text, const char* type,
+                           const char* audio, long long lineTick, long long audioTick,
+                           const char* src)
 {
     std::string line;
-    line.reserve(text.size() * 3 + 64);
+    line.reserve(text.size() * 3 + 96);
     line += std::to_string((unsigned)id);
     line += ',';
     CsvAppend(line, text);
@@ -1149,6 +1206,12 @@ static bool WriteRowLocked(uint32_t id, const std::wstring& text, const char* ty
     line += (type && type[0]) ? type : "unknown";
     line += ',';
     CsvAppendA(line, (audio && audio[0]) ? audio : "(NULL)");
+    line += ',';
+    line += std::to_string((long long)(lineTick - g_dumpT0));
+    line += ',';
+    if (audioTick > 0 && audio) line += std::to_string((long long)(audioTick - g_dumpT0));
+    line += ',';
+    line += (src && src[0]) ? src : "unknown";
     line += "\r\n";
 
     bool wrote = false;
@@ -1179,12 +1242,12 @@ static bool FlushOneLocked(bool force)
     DumpPending& e = g_dumpPending[g_dumpPendHead];
     long long now = (long long)GetTickCount64();
     char audio[256] = {0};
-    unsigned long long readSeq = 0;
-    bool hasAudio = PendingAudio(e.tick, audio, sizeof(audio), &readSeq);
+    unsigned long long segSeq = 0;
+    long long audioTick = 0;
+    bool hasAudio = PendingAudio(e.tick, audio, sizeof(audio), &segSeq, &audioTick);
     if (!hasAudio && !force && now - e.tick < 1500) return false;   // 再等等 LS0 读
 
-    WriteRowLocked(e.id, e.text, e.type, hasAudio ? audio : "");
-    if (hasAudio) ConsumeLs0(readSeq);
+    WriteRowLocked(e.id, e.text, e.type, hasAudio ? audio : "", e.tick, hasAudio ? audioTick : 0, e.src);
     g_dumpPendHead = (g_dumpPendHead + 1) % DUMP_PENDING_MAX;
     --g_dumpPendCount;
     return true;
@@ -1227,12 +1290,13 @@ static void DumpInit()
         FindClose(f);
     }
     g_dumpPath = sub + L"\\dump_" + std::to_wstring(next) + L".csv";
+    g_dumpT0 = (long long)GetTickCount64();
 
     HANDLE h = CreateFileW(g_dumpPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
                            nullptr, CREATE_ALWAYS, 0, nullptr);
     if (h != INVALID_HANDLE_VALUE)
     {
-        static const char hdr[] = "\xEF\xBB\xBF" "id,text,type,audio\r\n";
+        static const char hdr[] = "\xEF\xBB\xBF" "id,text,type,audio,t_ms,audio_ms,src\r\n";
         DWORD wr = 0;
         WriteFile(h, hdr, (DWORD)(sizeof(hdr) - 1), &wr, nullptr);
         CloseHandle(h);
@@ -1240,8 +1304,9 @@ static void DumpInit()
     Log("[DUMP] %ls (debug=1)\n", g_dumpPath.c_str());
 }
 
-// 一行：<id>,<文本>,<talk|speech>,<LS0+偏移 或 (NULL)>
-static void DumpLine(uint32_t id, const std::wstring& text, const char* type)
+// 一行：<id>,<文本>,<talk|speech>,<LS0+偏移 或 (NULL)>,<t_ms>,<audio_ms>,<src>
+static void DumpLine(uint32_t id, const std::wstring& text, const char* type,
+                     const char* src)
 {
     if (!g_dumpEnabled || !g_dumpLockInit) return;
     int rank = text.empty() ? 1 : 2;
@@ -1257,7 +1322,7 @@ static void DumpLine(uint32_t id, const std::wstring& text, const char* type)
 
     if (text.empty())
     {
-        WriteRowLocked(id, text, type, "");
+        WriteRowLocked(id, text, type, "", (long long)GetTickCount64(), 0, src);
     }
     else
     {
@@ -1267,6 +1332,7 @@ static void DumpLine(uint32_t id, const std::wstring& text, const char* type)
         g_dumpPending[slot].id = id;
         g_dumpPending[slot].text = text;
         g_dumpPending[slot].type = type;
+        g_dumpPending[slot].src = src;
         g_dumpPending[slot].tick = (long long)GetTickCount64();
         ++g_dumpPendCount;
     }
@@ -1300,9 +1366,10 @@ static void PumpPending(long long now)
     if (!expired && g_pendText == g_text) { g_pendOn = false; return; }  // 换上同样的字没意义
     uint32_t id = g_pendId; std::wstring t = g_pendText; bool fb = g_pendFb;
     const char* type = g_pendType;
+    const char* src = g_pendSrc;
     long long dur = g_pendDur > 0 ? g_pendDur : SubDurMs(t, 0);
     g_pendOn = false;
-    ApplySubtitle(id, t, dur, true, fb, type);
+    ApplySubtitle(id, t, dur, true, fb, type, src);
 }
 
 static bool IsPlaceholderText(const std::wstring& t);   // 定义在文件后半（采样节点一节）
@@ -2126,6 +2193,12 @@ static const char* KindTag(int kind)
     return kind == KIND_SPEECH ? "speech" : (kind == KIND_TALK ? "talk" : "unknown");
 }
 
+// v11.6 两条来源去重：节点（NodeStart）刚给出真句后的一小段时间内，
+//   SNDreq 那条 a2[0] 不再投喂/写 dump —— 它可能是同一个 Talk 的镜像 ID（见 §一百零五）。
+#define SUB_NODE_DEDUP_MS 600
+static std::atomic<uint32_t> g_lastNodeScene{0xFFFFFFFFu};
+static std::atomic<DWORD>    g_lastNodeTick{0};
+
 // Steam SND 里「组头抽子采样」的固定 RVA（md5 6d586821… 已验证；非此版本不挂）
 #define SND_NODESTART_RVA  0x6D50u
 // 8B 4C 24 08   mov ecx,[esp+8]     a2 = len
@@ -2209,7 +2282,9 @@ static void DrainNodeEvents()
         }
 
         if (scene == 0 || scene >= 0x100) continue;
-        if (row < 3) continue;                  // 组头（0/1/2）不是具体句
+        // v11.6：组头（row 0/1/2）只存在于**呼喝组**；剧情关的行 0/1/2 是真实台词
+        //        （训练关 0_0_2 的开场三句就是这样），不能一律丢掉。
+        if (row < 3 && IsBarkScene(scene)) continue;
         auto fit = g_subs.find(ev);
         if (fit == g_subs.end())
         {
@@ -2217,7 +2292,7 @@ static void DrainNodeEvents()
             if (g_sceneIds.count(scene))
             {
 #if SC1SUB_DUMP
-                DumpLine(ev, std::wstring(), type);
+                DumpLine(ev, std::wstring(), type, "node");
 #endif
             }
             continue;                           // 表里没有 → 不显示
@@ -2225,7 +2300,7 @@ static void DrainNodeEvents()
         if (IsPlaceholderText(fit->second))     // 「（无译文）」：抓到但不上屏
         {
 #if SC1SUB_DUMP
-            DumpLine(ev, fit->second, type);
+            DumpLine(ev, fit->second, type, "node");
 #endif
             continue;
         }
@@ -2234,13 +2309,13 @@ static void DrainNodeEvents()
         if (g_traceOnlyTalk)
         {
 #if SC1SUB_DUMP
-            DumpLine(ev, fit->second, type);   // 只探测、不投喂
+            DumpLine(ev, fit->second, type, "node");   // 只探测、不投喂
 #endif
         }
         else if (!KindEnabled(kind))
         {
 #if SC1SUB_DUMP
-            DumpLine(ev, fit->second, type);   // 开关关闭：抓到但不显示
+            DumpLine(ev, fit->second, type, "node");   // 开关关闭：抓到但不显示
 #endif
         }
         else
@@ -2249,7 +2324,10 @@ static void DrainNodeEvents()
             //   不能用来算时长。改用 subtitle_bytes.h 的 IMA 字节数；没有就按字数估算。
             // 采样节点是**精确句**，必须能抢占刚由轮转兜底放上去的错句。
             long long dur = FinalDurMs(ev, fit->second, -1);
-            PushTextExact(ev, fit->second, dur, type);
+            PushTextExact(ev, fit->second, dur, type, "node");
+            // v11.6：记下"这个 scene 刚由节点给出真句"，供 SNDreq 兜底去重
+            g_lastNodeScene.store(scene, std::memory_order_relaxed);
+            g_lastNodeTick.store(GetTickCount(), std::memory_order_relaxed);
         }
 #endif
 
@@ -2314,6 +2392,21 @@ static int __cdecl HookSendSoundRequest(void* a0, void* a1, void* a2, void* a3, 
                 {
                     Log("[SNDreq] a2[0]=%08X id=%u scene=%02X row=%u type=%s <- BARK\n",
                         ev, ev, scene, row, type);
+                    // v11.6 去重：节点刚给过这个 scene 的真句 → a2[0] 不再投喂/写 dump
+                    DWORD nodeTk = g_lastNodeTick.load(std::memory_order_relaxed);
+                    bool nodeJustSpoke = g_lastNodeScene.load(std::memory_order_relaxed) == scene
+                                         && nodeTk
+                                         && (DWORD)(GetTickCount() - nodeTk) <= SUB_NODE_DEDUP_MS;
+                    if (nodeJustSpoke)
+                    {
+                        static std::unordered_map<uint32_t, bool> dedupLogged;
+                        if (!dedupLogged.count(ev))
+                        { dedupLogged[ev] = true;
+                          Log("[SNDreq] dedup id=%u (节点 %ums 内已给 scene=%02X 真句)\n",
+                              ev, (unsigned)(GetTickCount() - nodeTk), scene); }
+                    }
+                    else
+                    {
 #if SC1SUB_FEED
                     if (g_traceOnlyTalk) { /* probe only */ }
                     else if (g_subs.count(ev) && !IsPlaceholderText(g_subs[ev]))
@@ -2328,11 +2421,11 @@ static int __cdecl HookSendSoundRequest(void* a0, void* a1, void* a2, void* a3, 
                                     ev, type, ret,
                                     (g_pfnGetLen && ret >= 0) ? SafeGetLen(ret) : -1.0f,
                                     BytesForId(ev), dur);
-                            PushTextExact(ev, g_subs[ev], dur, type);
+                            PushTextExact(ev, g_subs[ev], dur, type, "sndreq");
                         }
 #if SC1SUB_DUMP
                         else
-                            DumpLine(ev, g_subs[ev], type);       // 开关关闭：抓到不显示
+                            DumpLine(ev, g_subs[ev], type, "sndreq");  // 开关关闭：抓到不显示
 #endif
                     }
                     else
@@ -2340,9 +2433,9 @@ static int __cdecl HookSendSoundRequest(void* a0, void* a1, void* a2, void* a3, 
 #if SC1SUB_DUMP
                         // dump 里也留一条：组头（无文本）或占位句
                         if (!g_subs.count(ev))
-                            DumpLine(ev, std::wstring(), type);
+                            DumpLine(ev, std::wstring(), type, "sndreq");
                         else
-                            DumpLine(ev, g_subs[ev], type);
+                            DumpLine(ev, g_subs[ev], type, "sndreq");
 #endif
                         if (enabled)   // 该来源被关闭：不猜、不轮转
                         {
@@ -2410,7 +2503,7 @@ static int __cdecl HookSendSoundRequest(void* a0, void* a1, void* a2, void* a3, 
                         {
                             auto fit = g_subs.find(hitId);
                             PushText(hitId, fit->second, FinalDurMs(hitId, fit->second, -1),
-                                     true, false, type);
+                                     true, false, type, "sndreq");
                         }
                         else if (g_rotateFallback)
                         {
@@ -2428,7 +2521,7 @@ static int __cdecl HookSendSoundRequest(void* a0, void* a1, void* a2, void* a3, 
                                 auto fit = g_subs.find(fb);
                                 if (fit != g_subs.end())
                                     PushText(fb, fit->second, FinalDurMs(fb, fit->second, -1),
-                                             true, true, type);
+                                             true, true, type, "sndreq");
                             }
                         }
                         else
@@ -2443,43 +2536,27 @@ static int __cdecl HookSendSoundRequest(void* a0, void* a1, void* a2, void* a3, 
                         }   // if (enabled)
                     }       // else (组头/占位)
 #endif
+                    }       // else (nodeJustSpoke 为假)
                 }
                 else
                 {
-                    // 【剧情对白，v10.9】原来这里一律跳过（韩版原生只给战斗呼喝出字幕），
-                    // 但用户要求剧情台词也显示 —— Steam 版没有通信框字幕，不显示就是彻底没有。
-                    // 只在 **a2[0] 本身就是具体句**（row>=3 且表里有真实译文）时显示；
-                    // 组头（row=0/1/2）仍不猜（剧情句的抽样我们拿不到，猜出来必然是错的）。
+                    // 【剧情对白，v11.6】**不再信任 a2[0]**。
+                    //
+                    // 2026-11-15 实测（训练关 0_0_2，dump_12 + 日志 4086–4216）：
+                    //   同一句台词会同时出现两个 ID ——
+                    //     SNDreq 的 a2[0]（低 16 位是**倒序镜像**：a2row + 真实行号 = 41）
+                    //     采样节点 NodeStart 的 editorId（真实字幕行号）
+                    //   把 a2[0] 当字幕行号 → 查到的是同一段对话的倒序（行 41/40 的训练场通信框
+                    //   台词被当成开场字幕显示，真正的开场句反而没出现）。
+                    // 所以剧情句一律以采样节点为准；这里只留一条带时间戳的轨迹日志，
+                    // 供以后核对「SND 请求时刻 vs 实际读音频时刻」。
                     static int n = 0;
                     bool exact = (row >= 3) && g_subs.count(ev) && !IsPlaceholderText(g_subs[ev]);
-                    if (n++ < 30)
-                        Log("[SNDreq] %s a2[0]=%08X id=%u scene=%02X row=%u type=%s (scene=剧情/其它)\n",
-                            exact ? "STORY" : "skip", ev, ev, scene, row, type);
-#if SC1SUB_DUMP
-                    // 只要这一句没有真正投喂，就在 dump 里留一条（ID + 句子 + 类型）。
-                    // scene 在字幕表里没有任何分组的（音乐/环境）不进 dump，避免噪声。
-                    if (!(exact && enabled && !g_traceOnlyTalk) && g_sceneIds.count(scene))
-                    {
-                        if (g_subs.count(ev))
-                            DumpLine(ev, g_subs[ev], type);
-                        else
-                            DumpLine(ev, std::wstring(), type);
-                    }
-#endif
-#if SC1SUB_FEED
-                    // 剧情句是引擎"点名播放"的确定句子，同样走精确通道（可抢占兜底/不被挂起）
-                    if (exact && enabled && !g_traceOnlyTalk)
-                    {
-                        long long dur = FinalDurMs(ev, g_subs[ev], ret);
-                        static int nDur2 = 0;
-                        if (nDur2++ < 30)
-                            Log("[DUR] id=%u type=%s handle=%d sec=%.3f bytes=%u final=%lldms\n",
-                                ev, type, ret,
-                                (g_pfnGetLen && ret >= 0) ? SafeGetLen(ret) : -1.0f,
-                                BytesForId(ev), dur);
-                        PushTextExact(ev, g_subs[ev], dur, type);
-                    }
-#endif
+                    if (n++ < 60)
+                        Log("[SNDreq] story-skip a2[0]=%08X id=%u scene=%02X row=%u handle=%d "
+                            "tbl=%s type=%s (以采样节点为准)\n",
+                            ev, ev, scene, row, ret, exact ? "有" : "无", type);
+                    (void)enabled;
                 }
             }
         }
@@ -2630,7 +2707,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)
     {
         g_hInst = h;                 // SelfDir()/dump/字体/YAML 都以它所在目录为基准
         if (!g_log) g_log = fopen(LOG_NAME, "a");
-        Log("=== SC1Subtitle v11.4 present+tex+wrap+80pct+kind+audio+dump ===\n");
+        Log("=== SC1Subtitle v11.6 present+tex+wrap+80pct+kind+nodeauth+time ===\n");
     }
     else if (reason == DLL_PROCESS_DETACH)
     {

@@ -113,13 +113,16 @@ cmd //c "D:\Code_GL\SCSC\tool\SC1Subtitle\build_asi.bat"
 | `[FEED] drop stale id=…` | 挂起超 1200ms 已丢弃 |
 | `[FEED] miss id=589824` | 表里本就没有该键（0x09 组全是「（无译文）」占位），正常 |
 | `[LEN] id=… scene=… row=… sec=…` | **诊断**：组头声音的真实秒数（离线比对 MAPS.LM0 用） |
-| `=== SC1Subtitle v11.4 present+tex+wrap+80pct+kind+audio+dump ===` | 横幅；版本不符=二进制没换 |
+| `=== SC1Subtitle v11.6 present+tex+wrap+80pct+kind+nodeauth+time ===` | 横幅；版本不符=二进制没换 |
 | `[CFG] … yaml=1 font=… size=… transparency=…% (alpha=…) talk=… speech=… linger=…ms line_height=… debug=… face=…` | YAML 已读；`face` 应等于 TTF 家族名 |
 | `[DUMP] <路径> (debug=1)` | 本局新建的 `dump_N.csv`；`debug=0` 时无文件 |
 | `[DUMP] CreateDirectory fail / write fail` | dump 目录或文件写不了（不再静默） |
 | `[DUR] id=… handle=… sec=… bytes=… final=…ms` | 字幕时长取值：`sec` 非 0=请求句柄长度；否则看 bytes/估算 |
 | `[IAT] patched … (LS0 offset tracking)` | debug 开启时给 SND/Core 打 LS0 读追踪 |
-| `[LS0] read … +偏移 size=…` | 前 5 条 LS0 读，用于确认 audio 列来源 |
+| `[LS0] read … +偏移 size=…` | 前 40 条 LS0 读，用于确认 audio 列来源与时间线 |
+| `[SNDreq] story-skip …` | 剧情句的 a2[0] 已不再采信（只留轨迹），字幕等 `[NODE]` |
+| `[SNDreq] dedup …` | 节点已给过同一 scene 的真句，SNDreq 兜底被丢弃 |
+| `[+0001234]` 行首 | v11.6 起每行日志带相对毫秒时间戳 |
 | `[FEED] hit … src=exact type=talk` | 来源分类：`type=talk/speech` |
 
 ## 五、字幕 ID 正源
