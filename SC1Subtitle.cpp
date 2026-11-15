@@ -148,29 +148,81 @@ static const DWORD kTSSList[] = {
 
 #define FVF_XYZRHW_DIFFUSE_TEX1  (0x004 | 0x040 | 0x100)   /* = 0x144 */
 
-#define ASI_VERSION "1.2.0"   // 与 git tag 一致（v*.*.* 起，内部 11.x 编号停用）
-#define LOG_NAME "SC1Subtitle.log"
+#define ASI_VERSION "1.3.0"   // 与 git tag 一致（v*.*.* 起，内部 11.x 编号停用）
+// ===================== 运行期产物目录（v1.3.0）=====================
+// 所有调试产物统一写到 **<asi目录>\dump\**：
+//   SC1Subtitle.log          日志（每次启动清空重写）
+//   dump.csv                 字幕表（每次启动清空重写，不再递增 dump_N）
+//   SC1Subtitle_crash_*.dmp  崩溃转储
+//   SC1Subtitle_crash_*.txt  崩溃文本报告
+// 三者都是 YAML `debug=true`（默认）下的产物；debug=false 时一个文件都不建。
+static std::wstring SelfDir();          // 定义在下方（Log 里要用）
+static std::wstring DumpDirW();         // <asi目录>\dump（首次调用时创建）
+
 // ⚠ 多线程：Log 会被 Present 线程、SND 采样钩子线程、游戏逻辑线程（SNDreq）并发调用。
 //   同一个 FILE* 并发 vfprintf/fflush = 未定义行为（堆破坏 → GPF）。
 //   SRWLOCK 可静态初始化（SRWLOCK_INIT），不需要 DllMain 里额外初始化。
-static SRWLOCK   g_logLock = SRWLOCK_INIT;
-static FILE*     g_log = nullptr;
-static long long g_logT0 = 0;      // 首次写日志的时刻（v11.6：每行前缀 [+毫秒]）
+// v1.3.0：配置（debug 开关）读出来之前，日志先缓存在内存里；
+//         读到 debug=true 再落盘并回放，debug=false 直接丢弃——不会留下半个日志文件。
+static SRWLOCK    g_logLock = SRWLOCK_INIT;
+static FILE*      g_log = nullptr;
+static long long  g_logT0 = 0;          // 首条日志的时刻（每行前缀 [+毫秒]）
+static int        g_logState = 0;       // 0=等配置 1=开 2=关
+static std::vector<std::string> g_logPending;
+
+static void LogOpenLocked()
+{
+    if (g_log) return;
+    std::wstring p = DumpDirW() + L"\\SC1Subtitle.log";
+    _wfopen_s(&g_log, p.c_str(), L"w");        // 启动清空（与 dump.csv 一致）
+}
+
 static void Log(const char* fmt, ...)
 {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = _vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+
     AcquireSRWLockExclusive(&g_logLock);
-    if (!g_log) g_log = fopen(LOG_NAME, "a");
-    if (g_log)
+    long long now = (long long)GetTickCount64();
+    if (!g_logT0) g_logT0 = now;
+    char line[1100];
+    _snprintf_s(line, sizeof(line), _TRUNCATE, "[+%07lld] %s", now - g_logT0, buf);
+
+    if (g_logState == 2) { ReleaseSRWLockExclusive(&g_logLock); return; }
+    if (g_logState == 0)
     {
-        long long now = (long long)GetTickCount64();
-        if (!g_logT0) g_logT0 = now;
-        // v11.6：没有时间戳就无法判断「SND 请求时刻 vs 实际播放时刻」，每行加 [+ms]
-        fprintf(g_log, "[+%07lld] ", now - g_logT0);
-        va_list ap; va_start(ap, fmt);
-        vfprintf(g_log, fmt, ap);
-        va_end(ap);
-        fflush(g_log);
+        if (g_logPending.size() < 512) g_logPending.push_back(line);
+        ReleaseSRWLockExclusive(&g_logLock);
+        return;
     }
+    LogOpenLocked();
+    if (g_log) { fputs(line, g_log); fputc('\n', g_log); fflush(g_log); }
+    ReleaseSRWLockExclusive(&g_logLock);
+}
+
+// 配置读完（知道 debug 开/关）后调用一次：落盘并回放，或整体丢弃
+static void LogCommitConfig(bool enable)
+{
+    AcquireSRWLockExclusive(&g_logLock);
+    g_logState = enable ? 1 : 2;
+    if (enable)
+    {
+        LogOpenLocked();
+        if (g_log)
+        {
+            for (size_t i = 0; i < g_logPending.size(); ++i)
+            {
+                fputs(g_logPending[i].c_str(), g_log);
+                fputc('\n', g_log);
+            }
+            fflush(g_log);
+        }
+    }
+    g_logPending.clear();
     ReleaseSRWLockExclusive(&g_logLock);
 }
 
@@ -197,7 +249,7 @@ struct SubCfg
     bool renderSpeech = false;     // Speech(native 1407) 来源的字幕：默认关
     int  lingerMs = 1000;          // 音频结束后、无新字幕时继续停留的时间：默认 1s
     double lineHeight = 1.2;       // 行高倍数（相对字体像素高）：默认 1.2
-    bool debugDump = true;         // dump_*.csv 开关：默认开
+    bool debugDump = true;         // 调试产物开关（dump\ 下的 log/csv/dmp）：默认开
     bool yamlFound = false;
 };
 static SubCfg g_cfg;
@@ -238,6 +290,16 @@ static std::wstring SelfDir()
     GetCurrentDirectoryW(MAX_PATH, cwd);
     lstrcpynW(g_selfDir, cwd, MAX_PATH);
     return std::wstring(g_selfDir);
+}
+
+// <asi目录>\dump —— 日志 / dump.csv / 崩溃转储的唯一落点（v1.3.0）
+static std::wstring DumpDirW()
+{
+    static std::wstring cached;
+    if (!cached.empty()) return cached;
+    cached = SelfDir() + L"\\dump";
+    CreateDirectoryW(cached.c_str(), nullptr);   // 已存在时返回 ERROR_ALREADY_EXISTS，忽略
+    return cached;
 }
 
 // ===================== 崩溃抓取（v1.2.0）=====================
@@ -330,8 +392,11 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep)
 // 由 RenderFrame 在正常帧里调用一次（不要在 DllMain 里 LoadLibrary）
 static void EnsureCrashHandler()
 {
-    if (g_prevCrashFilter) return;
-    std::wstring d = SelfDir();
+    static bool checked = false;
+    if (checked) return;
+    checked = true;
+    if (!g_cfg.debugDump) { Log("[CRASH] disabled by yaml (debug=false)\n"); return; }   // dmp 也是 debug 产物
+    std::wstring d = DumpDirW();                 // v1.3.0：转储与日志/csv 同放 dump 目录
     WideCharToMultiByte(CP_ACP, 0, d.c_str(), -1, g_crashDirA, sizeof(g_crashDirA) - 1, nullptr, nullptr);
     HMODULE dbg = LoadLibraryW(L"dbghelp.dll");
     if (dbg) g_pfnMiniDump = (PFN_MiniDumpWriteDump)GetProcAddress(dbg, "MiniDumpWriteDump");
@@ -663,7 +728,7 @@ static const wchar_t* DEMO_FALLBACK = L"TEST SUBTITLE AAAA";
 // 钩子没挂上（SND 版本不符）时自动退回轮转，行为与 v10.6 一致。
 static bool g_rotateFallback = (SC1SUB_GROUP_ROTATE != 0);
 
-// 【dump/dump_N.csv，v11.3】把捕获到的每条字幕落盘（含"抓到但没上屏"的），见 DumpLine。
+// 【dump/dump.csv】把捕获到的每条字幕落盘（含"抓到但没上屏"的），见 DumpLine。
 #ifndef SC1SUB_DUMP
 #define SC1SUB_DUMP 1
 #endif
@@ -1030,9 +1095,9 @@ static void PushTextExact(uint32_t id, const std::wstring& text, long long durMs
     ApplySubtitle(id, text, durMs, true, false, typeTag, src);
 }
 
-// ===================== dump/dump_N.csv（v11.6）+ LS0 音频段追踪 =====================
+// ===================== dump/dump.csv（v1.3.0）+ LS0 音频段追踪 =====================
 // 用户口径：
-//   - 每次启动新建一个 dump_N.csv（N 从 1 递增，已存在的跳过）；不再跨启动去重；
+//   - 固定写 <asi目录>\dump\dump.csv，每次启动 CREATE_ALWAYS 清空重写；
 //   - 列：id,text,type,audio,t_ms,audio_ms,src
 //       t_ms      = 这条字幕被投喂的时刻（相对 dump 起始，毫秒）
 //       audio_ms  = 认领到的音频段起始时刻（相对 dump 起始；无音频为空）
@@ -1461,35 +1526,8 @@ static void DumpInit()
     g_dumpEnabled = g_cfg.debugDump;
     if (!g_dumpEnabled) { Log("[DUMP] disabled by yaml (debug=false)\n"); return; }
 
-    std::wstring dir = SelfDir();
-    std::wstring sub = dir + L"\\dump";
-    if (!CreateDirectoryW(sub.c_str(), nullptr))
-    {
-        DWORD e = GetLastError();
-        if (e != ERROR_ALREADY_EXISTS)
-            Log("[DUMP] CreateDirectory fail err=%u path=%ls\n", e, sub.c_str());
-    }
-
-    // 每次启动一个新文件：扫描已有 dump_N.csv，取 max(N)+1
-    int next = 1;
-    WIN32_FIND_DATAW fd = {0};
-    std::wstring pat = sub + L"\\dump_*.csv";
-    HANDLE f = FindFirstFileW(pat.c_str(), &fd);
-    if (f != INVALID_HANDLE_VALUE)
-    {
-        do
-        {
-            if (wcsncmp(fd.cFileName, L"dump_", 5) == 0)
-            {
-                int n = 0;
-                const wchar_t* p = fd.cFileName + 5;
-                while (*p >= L'0' && *p <= L'9') { n = n * 10 + (*p - L'0'); ++p; }
-                if (n >= next) next = n + 1;
-            }
-        } while (FindNextFileW(f, &fd));
-        FindClose(f);
-    }
-    g_dumpPath = sub + L"\\dump_" + std::to_wstring(next) + L".csv";
+    // v1.3.0：固定 dump\dump.csv，每次启动清空重写（不再 dump_N 递增）
+    g_dumpPath = DumpDirW() + L"\\dump.csv";
     g_dumpT0 = (long long)GetTickCount64();
 
     HANDLE h = CreateFileW(g_dumpPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
@@ -1501,6 +1539,7 @@ static void DumpInit()
         WriteFile(h, hdr, (DWORD)(sizeof(hdr) - 1), &wr, nullptr);
         CloseHandle(h);
     }
+    else Log("[DUMP] create fail err=%u path=%ls\n", GetLastError(), g_dumpPath.c_str());
     Log("[DUMP] %ls (debug=1)\n", g_dumpPath.c_str());
 }
 
@@ -2957,6 +2996,7 @@ static void DoInit()
     if (g_inited.exchange(true)) return;
     if (MH_Initialize() != MH_OK) { Log("[INI] MH fail\n"); return; }
     LoadConfig();                 // 必须在字体/绘制/组表之前：size/透明度/字体都来自它
+    LogCommitConfig(g_cfg.debugDump);   // debug 已知：开→落盘并回放缓存；关→丢弃
     LoadSubtitleTable();
 #if SC1SUB_DUMP
     DumpInit();
@@ -2977,7 +3017,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)
     if (reason == DLL_PROCESS_ATTACH)
     {
         g_hInst = h;                 // SelfDir()/dump/字体/YAML 都以它所在目录为基准
-        if (!g_log) g_log = fopen(LOG_NAME, "a");
+        // v1.3.0：不在这里开文件——配置里的 debug 还没读出来，Log 先缓存
         Log("=== SC1Subtitle v" ASI_VERSION " present+tex+wrap+80pct+kind+nodeauth+time+lang+guard ===\n");
     }
     else if (reason == DLL_PROCESS_DETACH)

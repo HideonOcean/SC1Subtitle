@@ -67,12 +67,13 @@ cmd //c "D:\Code_GL\SCSC\tool\SC1Subtitle\build_asi.bat"
      speech=false                       # Speech(native 1407) 开关（通信框剧情对白）
      linger=1000                        # 音频结束后无新字幕时继续停留的毫秒数
      line_height=1.2                    # 行高倍数
-     debug=true                         # 是否写 dump_N.csv
+     debug=true                         # 是否写调试产物（dump\ 下的 log / dump.csv / 崩溃 dmp）
      ```
      解析器兼容旧的 `key: value`。改完重启游戏生效，无需重编译。字体家族名由 TTF `name` 表解析。
    - 完整交付目录：**`out\SC1Subtitle\`**，与游戏 `system\` 同构：
      `system\SC1Subtitle.asi`、`system\dinput8.dll`、`system\SC1Subtitle\`（yaml+ttf）、`system\dump\`。
-   - dump 写到 **`<asi目录>\dump\dump_N.csv`（= `system\dump\dump_N.csv`）**：
+   - 所有调试产物统一写到 **`<asi目录>\dump\`（= `system\dump\`）**：`SC1Subtitle.log`、`dump.csv`、崩溃 `SC1Subtitle_crash_*`。
+     其中 dump 表固定为 **`dump.csv`**（每次启动清空重写，不再 dump_N 递增）：
      每次启动取 max(N)+1 新建；UTF-8 BOM + 表头 `id,text,type,audio`。
      `audio` = `2_1_2.LS0+偏移` 或 `(NULL)`（由 SND/Core 的 KERNEL32 IAT 追踪 .LS0 读）。
      v11.0 因用 cwd 拼路径会变成 `system\system\dump`（写不出来），v11.1 已修。
@@ -81,7 +82,7 @@ cmd //c "D:\Code_GL\SCSC\tool\SC1Subtitle\build_asi.bat"
    - 字幕框左右各留窗口 10%（最多 80%），行距 `line_height`；
      最后一行仍贴 440/480，多出的行向上长。
 3. 游戏 `system/` 用 `out/ENG2CHS` 覆盖（中文包，13 `.u` + 33 `.int`；**不含字幕 UC 改动**）
-4. 读游戏目录下 `SC1Subtitle.log`
+4. 读游戏目录下 `system\dump\SC1Subtitle.log`
 
 ## 四、日志判读（v10.4）
 
@@ -90,7 +91,7 @@ cmd //c "D:\Code_GL\SCSC\tool\SC1Subtitle\build_asi.bat"
 | `[TAB] language=chs file=…\LOCALIZATION\HUD.chs` | v11.7：按 ini 的 `[Engine.Engine] Language=` 选文件 |
 | `[DEV] texture dropped (new device / device lost)` | v11.8：设备换/丢 → 纹理作废、下一帧重建 |
 | `[PRES] SEH caught (total=N)` | v1.1.2 起：本插件代码里的异常被拦住（一次也不该出现；出现说明有 bug） |
-| `[CRASH] handler ready (minidump=yes …)` | v1.2.0：崩溃抓取已就绪；崩溃时生成 `SC1Subtitle_crash_<时间>.dmp/.txt` |
+| `[CRASH] handler ready (minidump=yes dir=…\dump)` | 崩溃抓取已就绪；崩溃时在 `dump\` 生成 `SC1Subtitle_crash_<时间>.dmp/.txt` |
 | `[IAT] xxx.dll reloaded … re-patch` | v1.2.0：模块被卸载重载，IAT 补丁自动重打 |
 | `[TAB] loaded 3692/3692 from …` | `[SubTitle]` 表载入正常（`0/0` = 文件没读到/编码不对） |
 | `[HKS] Present hooked …E390 (D3DDrv base …)` | **关键**：Present 钩子已挂；RVA 应恰为 `0xE390` |
@@ -120,7 +121,7 @@ cmd //c "D:\Code_GL\SCSC\tool\SC1Subtitle\build_asi.bat"
 | `[LEN] id=… scene=… row=… sec=…` | **诊断**：组头声音的真实秒数（离线比对 MAPS.LM0 用） |
 | `=== SC1Subtitle v1.2.0 present+tex+wrap+80pct+kind+nodeauth+time+lang+guard ===` | 横幅（版本号 = git tag）；版本不符=二进制没换 |
 | `[CFG] … yaml=1 font=… size=… transparency=…% (alpha=…) talk=… speech=… linger=…ms line_height=… debug=… face=…` | YAML 已读；`face` 应等于 TTF 家族名 |
-| `[DUMP] <路径> (debug=1)` | 本局新建的 `dump_N.csv`；`debug=0` 时无文件 |
+| `[DUMP] <路径> (debug=1)` | 本局清空重写的 `dump.csv`；`debug=0` 时 log/csv/dmp 一个都不建 |
 | `[DUMP] CreateDirectory fail / write fail` | dump 目录或文件写不了（不再静默） |
 | `[DUR] id=… handle=… sec=… bytes=… final=…ms` | 字幕时长取值：`sec` 非 0=请求句柄长度；否则看 bytes/估算 |
 | `[IAT] patched … (LS0 offset tracking)` | debug 开启时给 SND/Core 打 LS0 读追踪 |
