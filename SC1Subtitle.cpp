@@ -148,7 +148,7 @@ static const DWORD kTSSList[] = {
 
 #define FVF_XYZRHW_DIFFUSE_TEX1  (0x004 | 0x040 | 0x100)   /* = 0x144 */
 
-#define ASI_VERSION "1.3.0"   // 与 git tag 一致（v*.*.* 起，内部 11.x 编号停用）
+#define ASI_VERSION "1.4.0"   // 与 git tag 一致（v*.*.* 起，内部 11.x 编号停用）
 // ===================== 运行期产物目录（v1.3.0）=====================
 // 所有调试产物统一写到 **<asi目录>\dump\**：
 //   SC1Subtitle.log          日志（每次启动清空重写）
@@ -247,6 +247,7 @@ struct SubCfg
     int  bgTransparency = 75;
     bool renderTalk = true;        // Talk(native 1408) 来源的字幕：默认开
     bool renderSpeech = false;     // Speech(native 1407) 来源的字幕：默认关
+    bool unknownAsTalk = true;     // 没有 Speech/Talk 标记的事件：按 Talk 显示（默认开）
     int  lingerMs = 1000;          // 音频结束后、无新字幕时继续停留的时间：默认 1s
     double lineHeight = 1.2;       // 行高倍数（相对字体像素高）：默认 1.2
     bool debugDump = true;         // 调试产物开关（dump\ 下的 log/csv/dmp）：默认开
@@ -563,7 +564,7 @@ static void LoadConfig()
     g_cfg.dir = SelfDir() + L"\\SC1Subtitle";
     std::wstring fontName = L"ChangBanDianSong-16-SC.ttf";
     int sizePx = 16, trans = 75;
-    bool renderTalk = true, renderSpeech = false;
+    bool renderTalk = true, renderSpeech = false, unknownAsTalk = true;
     int lingerMs = 1000;
     double lineHeight = 1.2;
     bool debugDump = true;
@@ -628,6 +629,8 @@ static void LoadConfig()
                             renderTalk = ParseBoolW(val, renderTalk);
                         else if (key == L"speech" || key == L"render_speech" || key == L"subtitle_speech")
                             renderSpeech = ParseBoolW(val, renderSpeech);
+                        else if (key == L"unknown_as_talk" || key == L"unknown_talk" || key == L"show_unknown")
+                            unknownAsTalk = ParseBoolW(val, unknownAsTalk);
                         else if (key == L"linger" || key == L"linger_ms" || key == L"subtitle_linger" ||
                                  key == L"subtitle_linger_ms")
                             lingerMs = ParseIntW(val, lingerMs);
@@ -657,6 +660,7 @@ static void LoadConfig()
     g_cfg.bgTransparency = trans;
     g_cfg.renderTalk = renderTalk;
     g_cfg.renderSpeech = renderSpeech;
+    g_cfg.unknownAsTalk = unknownAsTalk;
     g_cfg.lingerMs = lingerMs;
     g_cfg.lineHeight = lineHeight;
     g_cfg.debugDump = debugDump;
@@ -688,12 +692,12 @@ static void LoadConfig()
     else if (!fontName.empty())
         g_cfg.face = fontName;                        // 已安装字体：值就是家族名
 
-    Log("[CFG] %ls  yaml=%d font=%ls size=%d transparency=%d%% (alpha=%d) talk=%d speech=%d "
+    Log("[CFG] %ls  yaml=%d font=%ls size=%d transparency=%d%% (alpha=%d) talk=%d speech=%d unknown=%d "
         "linger=%dms line_height=%.2f debug=%d face=%ls\n",
         g_cfg.dir.c_str(), (int)g_cfg.yamlFound,
         g_cfg.fontPath.empty() ? fontName.c_str() : g_cfg.fontPath.c_str(),
         g_cfg.sizePx, g_cfg.bgTransparency, g_bgAlpha,
-        (int)g_cfg.renderTalk, (int)g_cfg.renderSpeech,
+        (int)g_cfg.renderTalk, (int)g_cfg.renderSpeech, (int)g_cfg.unknownAsTalk,
         g_cfg.lingerMs, g_cfg.lineHeight, (int)g_cfg.debugDump,
         g_cfg.face.empty() ? L"(默认)" : g_cfg.face.c_str());
 }
@@ -2477,7 +2481,7 @@ static bool IsPlaceholderText(const std::wstring& t);   // 定义在下方
 enum SubKind { KIND_UNKNOWN = 0, KIND_SPEECH = 1, KIND_TALK = 2 };
 static std::atomic<int>   g_lastKind{KIND_UNKNOWN};
 static std::atomic<DWORD> g_lastKindTick{0};
-#define SUB_KIND_WINDOW_MS 1500
+#define SUB_KIND_WINDOW_MS 3000
 
 static int ResolveKind(uint32_t scene)
 {
@@ -2579,7 +2583,20 @@ static void DrainNodeEvents()
         uint32_t scene = ev >> 16, row = ev & 0xFFFF;
         int kind = g_nodeQ[slot].kind;
         if (IsBarkScene(scene)) kind = KIND_TALK;          // 呼喝组一律 Talk
-        else if (kind == KIND_UNKNOWN) kind = KIND_SPEECH;
+        else if (kind == KIND_UNKNOWN)
+        {
+            // v1.4.0：没有 Speech/Talk 标记 —— 常见于 AI 直接播放的本地语音，
+            // 或 Talk/Speech 调用早于音频启动 3s 以上（如 4390915 黑手党报告）。
+            // 默认按 Talk 显示（本地语音本来就该有下方字幕）；显式 speech 的才隐藏。
+            kind = g_cfg.unknownAsTalk ? KIND_TALK : KIND_SPEECH;
+            static std::unordered_map<uint32_t, bool> unkLogged;
+            if (!unkLogged.count(scene))
+            {
+                unkLogged[scene] = true;
+                Log("[KIND] scene=%02X 无 Speech/Talk 标记 -> %s\n", scene,
+                    g_cfg.unknownAsTalk ? "按 talk 显示" : "按 speech 隐藏");
+            }
+        }
         const char* type = KindTag(kind);
 
         // 诊断：前 12 条把原始值打出来，确认 Steam 的 a3 语义与韩版一致

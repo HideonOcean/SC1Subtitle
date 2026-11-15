@@ -21,6 +21,10 @@ background_transparency=75
 # Speech = 走左上角通信框的剧情对白 → 默认关
 talk=true
 speech=false
+# 没有 Speech/Talk 标记的事件（AI 直接播放的本地语音）是否按 Talk 显示
+# true（默认）= 显示；false = 按 Speech 隐藏
+unknown_as_talk=true
+
 
 # 字幕滞留：音频结束后，若没有触发其他字幕，再停留多久（毫秒）。默认 1000。
 linger=1000
@@ -28,6 +32,6 @@ linger=1000
 # 行高倍数（相对字体像素高）。默认 1.2。
 line_height=1.2
 
-# 调试 dump：每次启动在 system\dump 下新建 dump_N.csv（N 递增）。
+# 调试产物：system\dump\ 下的 SC1Subtitle.log / dump.csv / 崩溃 dmp（每次启动清空）。
 # 列：字幕ID, 文本, 类型(speech/talk), 音频流+偏移（拿不到写 (NULL)）。
 debug=true
