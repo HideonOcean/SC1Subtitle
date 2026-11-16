@@ -148,7 +148,7 @@ static const DWORD kTSSList[] = {
 
 #define FVF_XYZRHW_DIFFUSE_TEX1  (0x004 | 0x040 | 0x100)   /* = 0x144 */
 
-#define ASI_VERSION "1.4.0"   // 与 git tag 一致（v*.*.* 起，内部 11.x 编号停用）
+#define ASI_VERSION "1.5.0"   // 与 git tag 一致（v*.*.* 起，内部 11.x 编号停用）
 // ===================== 运行期产物目录（v1.3.0）=====================
 // 所有调试产物统一写到 **<asi目录>\dump\**：
 //   SC1Subtitle.log          日志（每次启动清空重写）
@@ -929,6 +929,7 @@ static void LoadSubtitleTable()
 // ---------- 字幕状态 ----------
 static std::wstring g_text;
 static long long g_start_ms = 0, g_dur_ms = 0;
+static unsigned long long g_durSegSeq = 0;   // v1.5.0：本条字幕绑定的 LS0 音频段
 
 // ===== 时长（字节数）→ 行号 反查（v10.5）=====
 // 表由 MAPS.LM0 目录 + HUD.int 生成（subtitle_bytes.h）。用法：组头事件拿到实测
@@ -986,6 +987,10 @@ static long long    g_pendDur = 0;
 static const char*  g_pendType = "unknown";   // talk / speech（静态字面量，无需拷贝）
 static const char*  g_pendSrc  = "unknown";   // node / sndreq
 
+// 显示时长统一钳制：探针/估算的野值都可能很大或很小
+#define SUB_DUR_MIN_MS   600
+#define SUB_DUR_MAX_MS 60000
+
 static long long SubDurMs(const std::wstring& t, float seconds)
 {
     if (seconds > 0) return (long long)(seconds * 1000);
@@ -1021,6 +1026,7 @@ static void ApplySubtitle(uint32_t id, const std::wstring& text, long long durMs
 {
     g_text = text;
     g_dur_ms = durMs;
+    g_durSegSeq = 0;               // v1.5.0：新的一句重新认领音频段
     g_start_ms = (long long)GetTickCount64();
     if (isReal) g_realSeen = true;
     g_dirty = true;                 // 同长度不同字也要重建
@@ -1183,6 +1189,38 @@ static void PushLsSeg(const char* file, unsigned long long off, unsigned long lo
     }
     g_lsSeg[g_lsSegCount++] = s;
     ReleaseSRWLockExclusive(&g_ls0Lock);
+}
+
+// v1.5.0：按「本条字幕对应的 LS0 音频段」字节数校正显示时长。
+//   LS0 是 IMA 8kHz 单声道，实测 8000 字节 ≈ 1 秒（与 subtitle_bytes.h 同一换算）。
+//   长句（如 4063248，131 字）按字数估算会被 10s 上限截断，音频却有 13s；
+//   这里改成「音频还在读就一直延长」，段落读完即为真实时长。
+// 认领「本行开始后 1 秒内出现的第一段音频」的序号（只读，不碰 dump 的 used 标记）
+static unsigned long long ClaimDurationSeg(long long startMs)
+{
+    unsigned long long seq = 0;
+    AcquireSRWLockShared(&g_ls0Lock);
+    for (int i = 0; i < g_lsSegCount; ++i)
+    {
+        const LsSeg& s = g_lsSeg[i];
+        if (s.tick < startMs - 300) continue;
+        if (s.tick > startMs + 1000) break;
+        seq = s.seq;
+        break;
+    }
+    ReleaseSRWLockShared(&g_ls0Lock);
+    return seq;
+}
+
+static unsigned long long LsSegLenBySeq(unsigned long long seq)
+{
+    unsigned long long len = 0;
+    if (!seq) return 0;
+    AcquireSRWLockShared(&g_ls0Lock);
+    for (int i = 0; i < g_lsSegCount; ++i)
+        if (g_lsSeg[i].seq == seq) { len = g_lsSeg[i].len; break; }
+    ReleaseSRWLockShared(&g_ls0Lock);
+    return len;
 }
 
 struct LsHandle { HANDLE h; char file[160]; unsigned long pos; };
@@ -2213,6 +2251,17 @@ static void RenderFrame(void* self)
     DumpTick();                 // dump 挂起行：LS0 读到了/超时就落盘
 
     if (g_text.empty()) return;
+    // v1.5.0：音频段还在读就一直延长显示时长（长句不再被“按字数估算”的上限截断）
+    if (g_durSegSeq == 0) g_durSegSeq = ClaimDurationSeg(g_start_ms);
+    if (g_durSegSeq)
+    {
+        unsigned long long bytes = LsSegLenBySeq(g_durSegSeq);
+        if (bytes > 0)
+        {
+            long long want = (long long)(bytes / 8) + g_cfg.lingerMs;   // 8000 B/s
+            if (want > g_dur_ms && want <= SUB_DUR_MAX_MS) g_dur_ms = want;
+        }
+    }
     if (now - g_start_ms >= g_dur_ms || now < g_start_ms) { g_text.clear(); return; }
 
     void* dev = self ? *(void**)((char*)self + 0x4684) : nullptr;
@@ -2395,10 +2444,6 @@ static long long AudioDurMs(uint32_t ev, int handle)
     return 0;
 }
 
-// v11.8：时长统一钳制。探针给的值可能来自野句柄（很大/很小/负），
-// 直接拿去算 g_start_ms + g_dur_ms 会让字幕“永远不消失”或“立刻消失”。
-#define SUB_DUR_MIN_MS   600
-#define SUB_DUR_MAX_MS 60000
 static long long ClampDurMs(long long ms)
 {
     if (ms < SUB_DUR_MIN_MS) ms = SUB_DUR_MIN_MS;

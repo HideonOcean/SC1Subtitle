@@ -120,7 +120,7 @@ cmd //c "D:\Code_GL\SCSC\tool\SC1Subtitle\build_asi.bat"
 | `[FEED] drop stale id=…` | 挂起超 1200ms 已丢弃 |
 | `[FEED] miss id=589824` | 表里本就没有该键（0x09 组全是「（无译文）」占位），正常 |
 | `[LEN] id=… scene=… row=… sec=…` | **诊断**：组头声音的真实秒数（离线比对 MAPS.LM0 用） |
-| `=== SC1Subtitle v1.4.0 present+tex+wrap+80pct+kind+nodeauth+time+lang+guard ===` | 横幅（版本号 = git tag）；版本不符=二进制没换 |
+| `=== SC1Subtitle v1.5.0 present+tex+wrap+80pct+kind+nodeauth+time+lang+guard ===` | 横幅（版本号 = git tag）；版本不符=二进制没换 |
 | `[CFG] … yaml=1 font=… size=… transparency=…% (alpha=…) talk=… speech=… linger=…ms line_height=… debug=… face=…` | YAML 已读；`face` 应等于 TTF 家族名 |
 | `[DUMP] <路径> (debug=1)` | 本局清空重写的 `dump.csv`；`debug=0` 时 log/csv/dmp 一个都不建 |
 | `[DUMP] CreateDirectory fail / write fail` | dump 目录或文件写不了（不再静默） |
