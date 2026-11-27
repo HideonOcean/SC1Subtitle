@@ -1,0 +1,37 @@
+# ============================================================================
+# SC1Subtitle.asi 渲染参数
+# 位置：<游戏根>\system\SC1Subtitle\SC1Subtitle.yaml（与 SC1Subtitle.asi 同级的子目录）
+# 格式：key=value（# 之后是注释）；修改后下次启动游戏生效，无需重新编译。
+# ============================================================================
+
+# 字体文件：相对本文件所在目录（system/SC1Subtitle/）；
+# 也可以写绝对路径，或已安装字体的家族名。
+font=ChangBanDianSong-16-SC.ttf
+
+# 字幕字号：480p 画布上的像素高（640x480 时就是 16）。
+# 实际字号 = 本值 × min(屏宽/640, 屏高/480)，再吸附到本值的整数倍。
+size=16
+
+# 黑底透明度：0 = 全黑不透明，100 = 完全透明。
+# 75 = 75% 透明（黑底只剩 25% 不透明度，约 alpha=64）。
+background_transparency=75
+
+# 来源开关（native 1408 Talk / native 1407 Speech），互相独立。
+# Talk   = AI 呼喝 + 用 Talk 播放的剧情句（卡尔特工那段就是 Talk）→ 默认开
+# Speech = 走左上角通信框的剧情对白 → 默认关
+talk=true
+speech=false
+# 没有 Speech/Talk 标记的事件（AI 直接播放的本地语音）是否按 Talk 显示
+# true（默认）= 显示；false = 按 Speech 隐藏
+unknown_as_talk=true
+
+
+# 字幕滞留：音频结束后，若没有触发其他字幕，再停留多久（毫秒）。默认 1000。
+linger=1000
+
+# 行高倍数（相对字体像素高）。默认 1.2。
+line_height=1.2
+
+# 调试产物：system\dump\ 下的 SC1Subtitle.log / dump.csv / 崩溃 dmp（每次启动清空）。
+# 列：字幕ID, 文本, 类型(speech/talk), 音频流+偏移（拿不到写 (NULL)）。
+debug=true
