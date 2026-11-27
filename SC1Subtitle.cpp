@@ -929,6 +929,9 @@ static void LoadSubtitleTable()
         if (row < 3) continue;                 // 跳过组头/占位行
         if (kv.second.empty()) continue;
         if (kv.second.find(L"\xFF08\x65E0\x8BD1\x6587") != std::wstring::npos) continue; // 无译文 占位
+        wchar_t idbuf[16] = {0};
+        swprintf_s(idbuf, L"%u", kv.first);
+        if (kv.second == idbuf) continue;      // 文本就是 ID：占位行，不参与兜底轮转
         g_sceneIds[scene].push_back(kv.first);
     }
     for (auto& kv : g_sceneIds)
