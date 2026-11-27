@@ -86,8 +86,6 @@ static HRESULT D_GetPixelShader(void* d, DWORD* h)  { return ((HRESULT(__stdcall
 // ⚠ 必须传满 4 个参数（level, locked_rect, rect, flags）：少传一个 → __stdcall 多弹一个 dword → 栈错位 → GPF
 static HRESULT T_LockRect(void* t, UINT lv, D3LOCKED_RECT* lr, const RECT* rc, DWORD flags)
 { return ((HRESULT(__stdcall*)(void*, UINT, D3LOCKED_RECT*, const RECT*, DWORD))D3Vt(t)[16])(t, lv, lr, rc, flags); }
-static HRESULT D_GetViewport(void* d, D3VIEWPORT8* vp)
-{ return ((HRESULT(__stdcall*)(void*, D3VIEWPORT8*))D3Vt(d)[41])(d, vp); }
 static void    T_UnlockRect(void* t, UINT lv) { ((HRESULT(__stdcall*)(void*, UINT))D3Vt(t)[17])(t, lv); }
 static ULONG   T_Release(void* t) { return ((ULONG(__stdcall*)(void*))D3Vt(t)[2])(t); }
 
@@ -148,7 +146,7 @@ static const DWORD kTSSList[] = {
 
 #define FVF_XYZRHW_DIFFUSE_TEX1  (0x004 | 0x040 | 0x100)   /* = 0x144 */
 
-#define ASI_VERSION "1.7.0"   // 与 git tag 一致（v*.*.* 起，内部 11.x 编号停用）
+#define ASI_VERSION "1.8.0"   // 与 git tag 一致（v*.*.* 起，内部 11.x 编号停用）
 // ===================== 运行期产物目录（v1.3.0）=====================
 // 所有调试产物统一写到 **<asi目录>\dump\**：
 //   SC1Subtitle.log          日志（每次启动清空重写）
@@ -824,6 +822,74 @@ static std::wstring IniLanguage()
     return std::wstring();
 }
 
+// ---------------------------------------------------------------------------
+// 字幕表解析（格式见 docs/英韩字幕逆向总结.md）
+//   - 一行一条：<十进制 id>=<文本>
+//   - 全 '=' 行：分区线，跳过但继续读
+//   - '@@@' 行：用户标记，后面的内容不再加载
+//   - ';' 开头：注释
+// 返回本次读到的条数（同一 id 以最后一次为准）。
+static size_t ParseSubtitleTable(const std::wstring& text)
+{
+    size_t sec = text.find(L"[SubTitle]");
+    size_t pos = (sec == std::wstring::npos) ? 0 : sec + 10;   // 纯 id=text 文件也接受
+    size_t n = 0;
+    while (pos < text.size())
+    {
+        size_t eol = text.find(L'\n', pos);
+        std::wstring line = text.substr(pos, eol == std::wstring::npos ? text.size() - pos : eol - pos);
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        size_t a = line.find_first_not_of(L" \t");
+        size_t b = line.find_last_not_of(L" \t");
+        std::wstring t = (a == std::wstring::npos) ? std::wstring() : line.substr(a, b - a + 1);
+        if (t == L"@@@" || t == L"[@@@]") break;   // 用户标记：后面的内容不加载
+        bool sep = t.size() >= 2;                  // 一长串 '='：分区线，跳过继续读
+        for (wchar_t c : t) { if (c != L'=') { sep = false; break; } }
+        if (!sep)
+        {
+            if (!t.empty() && t[0] == L'[' && t.find(L']') != std::wstring::npos && t != L"[SubTitle]") break;
+            size_t eq = line.find(L'=');
+            if (eq != std::wstring::npos && !line.empty() && line[0] != L';')
+            {
+                std::wstring key = line.substr(0, eq), val = line.substr(eq + 1);
+                uint32_t id = 0; bool ok = !key.empty();
+                for (wchar_t c : key) { if (c < L'0' || c > L'9') { ok = false; break; } id = id * 10 + (c - L'0'); }
+                if (ok && !val.empty()) { g_subs[id] = val; n++; }
+            }
+        }
+        if (eol == std::wstring::npos) break;
+        pos = eol + 1;
+    }
+    return n;
+}
+
+// 组头兜底表：每个 scene 收集全部可用句子（row>=3、非占位），按 row 升序。
+// 组头事件（scene<<16|row=0/1/2）在表里无键，引擎不告诉是哪一句；轮转取句避免永远停在第一句。
+static void BuildSceneFallback()
+{
+    g_firstRow.clear();
+    g_sceneIds.clear();
+    g_sceneCursor.clear();
+    for (auto& kv : g_subs)
+    {
+        uint32_t scene = kv.first >> 16, row = kv.first & 0xFFFF;
+        if (row < 3) continue;                 // 跳过组头/占位行
+        if (kv.second.empty()) continue;
+        if (kv.second.find(L"\xFF08\x65E0\x8BD1\x6587") != std::wstring::npos) continue; // 无译文 占位
+        wchar_t idbuf[16] = {0};
+        swprintf_s(idbuf, L"%u", kv.first);
+        if (kv.second == idbuf) continue;      // 文本就是 ID：占位行，不参与兜底轮转
+        g_sceneIds[scene].push_back(kv.first);
+    }
+    for (auto& kv : g_sceneIds)
+    {
+        auto& v = kv.second;
+        std::sort(v.begin(), v.end(),
+                  [](uint32_t a, uint32_t b) { return (a & 0xFFFFu) < (b & 0xFFFFu); });
+        g_firstRow[kv.first] = std::make_pair(v.front() & 0xFFFFu, v.front());
+    }
+}
+
 static void LoadSubtitleTable()
 {
     // 以 ASI 所在目录为第一基准（= <游戏根>\system），再试 cwd / 游戏根。
@@ -888,59 +954,8 @@ static void LoadSubtitleTable()
     std::wstring text = LoadTextFileW(path);
     if (text.empty()) { Log("[TAB] empty %ls\n", path.c_str()); return; }
     Log("[TAB] language=%ls file=%ls\n", lang.empty() ? L"(none)" : lang.c_str(), path.c_str());
-    size_t sec = text.find(L"[SubTitle]");
-    size_t pos = (sec == std::wstring::npos) ? 0 : sec + 10;   // 纯 id=text 文件也接受
-    size_t n = 0;
-    while (pos < text.size())
-    {
-        size_t eol = text.find(L'\n', pos);
-        std::wstring line = text.substr(pos, eol == std::wstring::npos ? text.size() - pos : eol - pos);
-        if (!line.empty() && line.back() == L'\r') line.pop_back();
-        size_t a = line.find_first_not_of(L" \t");
-        size_t b = line.find_last_not_of(L" \t");
-        std::wstring t = (a == std::wstring::npos) ? std::wstring() : line.substr(a, b - a + 1);
-        bool sep = t.size() >= 2;                  // 一长串 '='：区块分隔线，跳过但继续加载后面的 ID
-        for (wchar_t c : t) { if (c != L'=') { sep = false; break; } }
-        if (!sep)
-        {
-            if (!t.empty() && t[0] == L'[' && t.find(L']') != std::wstring::npos && t != L"[SubTitle]") break;
-            size_t eq = line.find(L'=');
-            if (eq != std::wstring::npos && !line.empty() && line[0] != L';')
-            {
-                std::wstring key = line.substr(0, eq), val = line.substr(eq + 1);
-                uint32_t id = 0; bool ok = !key.empty();
-                for (wchar_t c : key) { if (c < L'0' || c > L'9') { ok = false; break; } id = id * 10 + (c - L'0'); }
-                if (ok && !val.empty()) { g_subs[id] = val; n++; }
-            }
-        }
-        if (eol == std::wstring::npos) break;
-        pos = eol + 1;
-    }
-
-    // 组头兜底表：每个 scene 收集**全部**可用句子（row>=3 且有真实译文），按 row 升序。
-    // 组头事件（scene<<16|row=0/1/2）在表里无键，引擎也没告诉我们是哪一句；
-    // v10.4 起**轮转**取句（不是永远取首句——那会让屏上永远停在「通知警卫。」）。
-    g_firstRow.clear();
-    g_sceneIds.clear();
-    g_sceneCursor.clear();
-    for (auto& kv : g_subs)
-    {
-        uint32_t scene = kv.first >> 16, row = kv.first & 0xFFFF;
-        if (row < 3) continue;                 // 跳过组头/占位行
-        if (kv.second.empty()) continue;
-        if (kv.second.find(L"\xFF08\x65E0\x8BD1\x6587") != std::wstring::npos) continue; // 无译文 占位
-        wchar_t idbuf[16] = {0};
-        swprintf_s(idbuf, L"%u", kv.first);
-        if (kv.second == idbuf) continue;      // 文本就是 ID：占位行，不参与兜底轮转
-        g_sceneIds[scene].push_back(kv.first);
-    }
-    for (auto& kv : g_sceneIds)
-    {
-        auto& v = kv.second;
-        std::sort(v.begin(), v.end(),
-                  [](uint32_t a, uint32_t b) { return (a & 0xFFFFu) < (b & 0xFFFFu); });
-        g_firstRow[kv.first] = std::make_pair(v.front() & 0xFFFFu, v.front());
-    }
+    size_t n = ParseSubtitleTable(text);
+    BuildSceneFallback();
     Log("[TAB] loaded %u/%u from %ls, fallback scenes=%u\n",
         (unsigned)g_subs.size(), (unsigned)n, path.c_str(), (unsigned)g_firstRow.size());
 }
@@ -1672,30 +1687,6 @@ static void PumpPending(long long now)
     ApplySubtitle(id, t, dur, true, fb, type, src);
 }
 
-static bool IsPlaceholderText(const std::wstring& t);   // 定义在文件后半（采样节点一节）
-
-static void PushSubtitle(uint32_t id, float seconds, bool isReal)
-{
-    auto it = g_subs.find(id);
-    if (it == g_subs.end())
-    {
-        // 同一个 ID 只记一次（呼喝 row=0/1/2 的「组头」事件每局会重复很多次）
-        static std::unordered_map<uint32_t, bool> logged;
-        if (!logged.count(id)) { logged[id] = true; Log("[FEED] miss id=%u (首见)\n", id); }
-#if SC1SUB_DUMP
-        DumpLine(id, std::wstring(), "unknown");          // 表里没有这一条
-#endif
-        return;
-    }
-    if (IsPlaceholderText(it->second))                // 「（无译文）」：抓到但不上屏
-    {
-#if SC1SUB_DUMP
-        DumpLine(id, it->second, "unknown");
-#endif
-        return;
-    }
-    PushText(id, it->second, SubDurMs(it->second, seconds), isReal, false, "unknown");
-}
 static void DemoPush()
 {
 #if DEMO_SUBTITLE_ID
