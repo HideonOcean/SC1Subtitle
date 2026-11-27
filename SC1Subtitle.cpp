@@ -896,20 +896,22 @@ static void LoadSubtitleTable()
         size_t eol = text.find(L'\n', pos);
         std::wstring line = text.substr(pos, eol == std::wstring::npos ? text.size() - pos : eol - pos);
         if (!line.empty() && line.back() == L'\r') line.pop_back();
+        size_t a = line.find_first_not_of(L" \t");
+        size_t b = line.find_last_not_of(L" \t");
+        std::wstring t = (a == std::wstring::npos) ? std::wstring() : line.substr(a, b - a + 1);
+        bool sep = t.size() >= 2;                  // 一长串 '='：区块分隔线，跳过但继续加载后面的 ID
+        for (wchar_t c : t) { if (c != L'=') { sep = false; break; } }
+        if (!sep)
         {
-            size_t a = line.find_first_not_of(L" \t");
-            size_t b = line.find_last_not_of(L" \t");
-            std::wstring t = (a == std::wstring::npos) ? std::wstring() : line.substr(a, b - a + 1);
-            if (t == L"==") break;                 // 分隔线：后面是无音频的缺省 ID，不加载
             if (!t.empty() && t[0] == L'[' && t.find(L']') != std::wstring::npos && t != L"[SubTitle]") break;
-        }
-        size_t eq = line.find(L'=');
-        if (eq != std::wstring::npos && !line.empty() && line[0] != L';')
-        {
-            std::wstring key = line.substr(0, eq), val = line.substr(eq + 1);
-            uint32_t id = 0; bool ok = !key.empty();
-            for (wchar_t c : key) { if (c < L'0' || c > L'9') { ok = false; break; } id = id * 10 + (c - L'0'); }
-            if (ok && !val.empty()) { g_subs[id] = val; n++; }
+            size_t eq = line.find(L'=');
+            if (eq != std::wstring::npos && !line.empty() && line[0] != L';')
+            {
+                std::wstring key = line.substr(0, eq), val = line.substr(eq + 1);
+                uint32_t id = 0; bool ok = !key.empty();
+                for (wchar_t c : key) { if (c < L'0' || c > L'9') { ok = false; break; } id = id * 10 + (c - L'0'); }
+                if (ok && !val.empty()) { g_subs[id] = val; n++; }
+            }
         }
         if (eol == std::wstring::npos) break;
         pos = eol + 1;
