@@ -148,7 +148,7 @@ static const DWORD kTSSList[] = {
 
 #define FVF_XYZRHW_DIFFUSE_TEX1  (0x004 | 0x040 | 0x100)   /* = 0x144 */
 
-#define ASI_VERSION "1.5.0"   // 与 git tag 一致（v*.*.* 起，内部 11.x 编号停用）
+#define ASI_VERSION "1.7.0"   // 与 git tag 一致（v*.*.* 起，内部 11.x 编号停用）
 // ===================== 运行期产物目录（v1.3.0）=====================
 // 所有调试产物统一写到 **<asi目录>\dump\**：
 //   SC1Subtitle.log          日志（每次启动清空重写）
@@ -845,6 +845,14 @@ static void LoadSubtitleTable()
 
     HANDLE h = INVALID_HANDLE_VALUE;
     std::wstring path;
+    // v1.7.0：优先读部署目录下的独立字幕表 <asi>\SC1Subtitle\Subtitle.txt。
+    // 该文件由 HUD.<lang> 的 [SubTitle] 导出，`==` 之后是无音频引用的缺省 ID（不加载）。
+    {
+        std::wstring sub = self + L"\\SC1Subtitle\\Subtitle.txt";
+        h = CreateFileW(sub.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                        OPEN_EXISTING, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) path = sub;
+    }
     for (size_t bi = 0; bi < bases.size() && h == INVALID_HANDLE_VALUE; ++bi)
     {
         for (size_t ni = 0; ni < names.size() && h == INVALID_HANDLE_VALUE; ++ni)
@@ -881,14 +889,20 @@ static void LoadSubtitleTable()
     if (text.empty()) { Log("[TAB] empty %ls\n", path.c_str()); return; }
     Log("[TAB] language=%ls file=%ls\n", lang.empty() ? L"(none)" : lang.c_str(), path.c_str());
     size_t sec = text.find(L"[SubTitle]");
-    if (sec == std::wstring::npos) { Log("[TAB] no [SubTitle]\n"); return; }
-    size_t pos = sec + 10, n = 0;
+    size_t pos = (sec == std::wstring::npos) ? 0 : sec + 10;   // 纯 id=text 文件也接受
+    size_t n = 0;
     while (pos < text.size())
     {
         size_t eol = text.find(L'\n', pos);
         std::wstring line = text.substr(pos, eol == std::wstring::npos ? text.size() - pos : eol - pos);
         if (!line.empty() && line.back() == L'\r') line.pop_back();
-        if (!line.empty() && line[0] == L'[' && line.find(L']') != std::wstring::npos && line != L"[SubTitle]") break;
+        {
+            size_t a = line.find_first_not_of(L" \t");
+            size_t b = line.find_last_not_of(L" \t");
+            std::wstring t = (a == std::wstring::npos) ? std::wstring() : line.substr(a, b - a + 1);
+            if (t == L"==") break;                 // 分隔线：后面是无音频的缺省 ID，不加载
+            if (!t.empty() && t[0] == L'[' && t.find(L']') != std::wstring::npos && t != L"[SubTitle]") break;
+        }
         size_t eq = line.find(L'=');
         if (eq != std::wstring::npos && !line.empty() && line[0] != L';')
         {
