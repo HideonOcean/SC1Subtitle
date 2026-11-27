@@ -146,7 +146,7 @@ static const DWORD kTSSList[] = {
 
 #define FVF_XYZRHW_DIFFUSE_TEX1  (0x004 | 0x040 | 0x100)   /* = 0x144 */
 
-#define ASI_VERSION "1.8.0"   // 与 git tag 一致（v*.*.* 起，内部 11.x 编号停用）
+#define ASI_VERSION "1.7.0"   // 与 git tag 一致（v*.*.* 起，内部 11.x 编号停用）
 // ===================== 运行期产物目录（v1.3.0）=====================
 // 所有调试产物统一写到 **<asi目录>\dump\**：
 //   SC1Subtitle.log          日志（每次启动清空重写）
