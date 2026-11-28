@@ -245,6 +245,7 @@ struct SubCfg
     int  bgTransparency = 75;
     bool renderTalk = true;        // Talk(native 1408) 来源的字幕：默认开
     bool readProbe = false;        // [RF] 读取探针：记录 LM0/SM0/SS0/ima/wav 的 ReadFile
+    bool readDump = false;         // [RFDUMP] 把 SM0/LM0/IMA/WAV 的读缓冲落盘
     bool renderSpeech = false;     // Speech(native 1407) 来源的字幕：默认关
     bool unknownAsTalk = true;     // 没有 Speech/Talk 标记的事件：按 Talk 显示（默认开）
     int  lingerMs = 1000;          // 音频结束后、无新字幕时继续停留的时间：默认 1s
@@ -565,6 +566,7 @@ static void LoadConfig()
     int sizePx = 16, trans = 75;
     bool renderTalk = true, renderSpeech = false, unknownAsTalk = true;
     bool readProbe = false;
+    bool readDump = false;
     int lingerMs = 1000;
     double lineHeight = 1.2;
     bool debugDump = true;
@@ -640,6 +642,8 @@ static void LoadConfig()
                             debugDump = ParseBoolW(val, debugDump);
                         else if (key == L"readprobe" || key == L"read_probe")
                             readProbe = ParseBoolW(val, readProbe);
+                        else if (key == L"readdump" || key == L"read_dump")
+                            readDump = ParseBoolW(val, readDump);
                     }
                 }
                 if (eol == std::wstring::npos) break;
@@ -662,6 +666,7 @@ static void LoadConfig()
     g_cfg.bgTransparency = trans;
     g_cfg.renderTalk = renderTalk;
     g_cfg.readProbe = readProbe;
+    g_cfg.readDump = readDump;
     g_cfg.renderSpeech = renderSpeech;
     g_cfg.unknownAsTalk = unknownAsTalk;
     g_cfg.lingerMs = lingerMs;
@@ -696,11 +701,11 @@ static void LoadConfig()
         g_cfg.face = fontName;                        // 已安装字体：值就是家族名
 
     Log("[CFG] %ls  yaml=%d font=%ls size=%d transparency=%d%% (alpha=%d) talk=%d speech=%d unknown=%d readprobe=%d "
-        "linger=%dms line_height=%.2f debug=%d face=%ls\n",
+        "readdump=%d linger=%dms line_height=%.2f debug=%d face=%ls\n",
         g_cfg.dir.c_str(), (int)g_cfg.yamlFound,
         g_cfg.fontPath.empty() ? fontName.c_str() : g_cfg.fontPath.c_str(),
         g_cfg.sizePx, g_cfg.bgTransparency, g_bgAlpha,
-        (int)g_cfg.renderTalk, (int)g_cfg.renderSpeech, (int)g_cfg.unknownAsTalk, (int)g_cfg.readProbe,
+        (int)g_cfg.renderTalk, (int)g_cfg.renderSpeech, (int)g_cfg.unknownAsTalk, (int)g_cfg.readProbe, (int)g_cfg.readDump,
         g_cfg.lingerMs, g_cfg.lineHeight, (int)g_cfg.debugDump,
         g_cfg.face.empty() ? L"(默认)" : g_cfg.face.c_str());
 }
@@ -1401,6 +1406,29 @@ static DWORD WINAPI HookSetFilePointer(HANDLE h, LONG dist, LONG* hi, DWORD meth
     ReleaseSRWLockExclusive(&g_lsLock);
     return r;
 }
+// [RFDUMP] 把读缓冲落盘：dump@rf@<name>_<off>_<size>.bin
+static void DumpReadBuffer(const char* file, unsigned long long off, const void* buf, DWORD size)
+{
+    static volatile LONG n = 0;
+    if (size < 4096 || size > (64u << 20)) return;
+    if (InterlockedIncrement(&n) > 12) return;
+    std::wstring dir = DumpDirW() + L"\\rf";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    const char* base = file;
+    for (const char* p = file; p && *p; ++p)
+        if (*p == '\\' || *p == '/') base = p + 1;
+    wchar_t wbase[128] = {0};
+    MultiByteToWideChar(CP_ACP, 0, base, -1, wbase, 128);
+    wchar_t path[MAX_PATH] = {0};
+    swprintf_s(path, L"%s\\%s_%llu_%u.bin", dir.c_str(), wbase, off, size);
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    WriteFile(h, buf, size, &wr, nullptr);
+    CloseHandle(h);
+    Log("[RFDUMP] %ls size=%u\n", path, size);
+}
+
 static BOOL WINAPI HookReadFile(HANDLE h, LPVOID buf, DWORD sz, LPDWORD read, LPOVERLAPPED ovl)
 {
     char file[160] = {0};
@@ -1435,8 +1463,13 @@ static BOOL WINAPI HookReadFile(HANDLE h, LPVOID buf, DWORD sz, LPDWORD read, LP
             if (InterlockedIncrement(&nLsLog) <= 40)
                 Log("[LS0] read %s +%llu size=%u\n", file, off, got);
         }
-        else if (g_cfg.readProbe)
+        else
         {
+            if (g_cfg.readDump && (!strcmp(ext, "SM0") || !strcmp(ext, "LM0") ||
+                                   !strcmp(ext, "IMA") || !strcmp(ext, "WAV")))
+                DumpReadBuffer(file, off, buf, got);
+            if (g_cfg.readProbe)
+            {
             // 读取探针：LM0/SM0/SS0/SP0/ima/wav 的每次读，尽量带上最近的节点 ID
             static volatile LONG nRfLog = 0;
             if (InterlockedIncrement(&nRfLog) <= 3000)
@@ -1452,6 +1485,7 @@ static BOOL WINAPI HookReadFile(HANDLE h, LPVOID buf, DWORD sz, LPDWORD read, LP
             }
         }
     }
+}
     return ok;
 }
 static BOOL WINAPI HookCloseHandle(HANDLE h)

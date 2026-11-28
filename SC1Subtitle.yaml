@@ -40,3 +40,8 @@ debug=true
 # 读取探针：记录 LM0/SM0/SS0/SP0/ima/wav 的 ReadFile（文件+偏移+字节数，尽量带节点 ID）。
 # 用于追踪呼喝这类通用语音到底怎么被读取；不需要时改 false。
 readprobe=true
+
+
+# 读缓冲落盘：把 SM0/LM0/IMA/WAV 的 ReadFile 缓冲写到 dumpf\<文件名>_<偏移>_<大小>.bin。
+# 用于离线解析呼喝等预载音频的容器布局；最多 12 个文件、单个 ≤64MB。
+readdump=true
