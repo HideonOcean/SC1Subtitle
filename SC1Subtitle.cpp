@@ -742,6 +742,7 @@ static const wchar_t* FONT_FILE_DEFAULT = L"ChangBanDianSong-16-SC.ttf";
 
 // ---------- [SubTitle] 表 ----------
 static std::unordered_map<uint32_t, std::wstring> g_subs;
+static std::unordered_map<uint32_t, bool> g_forced;   // [$$] 特殊放行：绕过 speech/talk 开关
 static std::unordered_map<uint32_t, std::vector<uint32_t>> g_sceneIds;  // scene → 可用句 id（升序）
 static std::unordered_map<uint32_t, unsigned> g_sceneCursor;           // scene → 轮转游标
 // 组头兜底表：scene -> (最小有效 row, 对应字幕 id)；只用于日志统计 fallback scenes=N。
@@ -834,6 +835,8 @@ static size_t ParseSubtitleTable(const std::wstring& text)
     size_t sec = text.find(L"[SubTitle]");
     size_t pos = (sec == std::wstring::npos) ? 0 : sec + 10;   // 纯 id=text 文件也接受
     size_t n = 0;
+    bool excluded = false;                                     // [@@]...[/@@] 之间不加载
+    bool forced = false;                                       // [$$]...[/$$] 之间：放行（绕过来源开关）
     while (pos < text.size())
     {
         size_t eol = text.find(L'\n', pos);
@@ -842,19 +845,31 @@ static size_t ParseSubtitleTable(const std::wstring& text)
         size_t a = line.find_first_not_of(L" \t");
         size_t b = line.find_last_not_of(L" \t");
         std::wstring t = (a == std::wstring::npos) ? std::wstring() : line.substr(a, b - a + 1);
-        if (t == L"@@@" || t == L"[@@@]") break;   // 用户标记：后面的内容不加载
-        bool sep = t.size() >= 2;                  // 一长串 '='：分区线，跳过继续读
-        for (wchar_t c : t) { if (c != L'=') { sep = false; break; } }
-        if (!sep)
+        // 区块标记（必须带方括号，允许 ] 后带注释）：
+        //   [##] ... [/##]  文本分隔，正常加载
+        //   [@@] ... [/@@]  不加载
+        //   [$$] ... [/$$]  特殊放行，正常加载
+        bool marker = false;
+        if (t.rfind(L"[##]", 0) == 0 || t.rfind(L"[/##]", 0) == 0) { excluded = false; marker = true; }
+        else if (t.rfind(L"[@@]", 0) == 0) { excluded = true; marker = true; }
+        else if (t.rfind(L"[/@@]", 0) == 0) { excluded = false; marker = true; }
+        else if (t.rfind(L"[$$]", 0) == 0) { excluded = false; forced = true; marker = true; }
+        else if (t.rfind(L"[/$$]", 0) == 0) { excluded = false; forced = false; marker = true; }
+        if (!marker && !excluded)
         {
-            if (!t.empty() && t[0] == L'[' && t.find(L']') != std::wstring::npos && t != L"[SubTitle]") break;
-            size_t eq = line.find(L'=');
-            if (eq != std::wstring::npos && !line.empty() && line[0] != L';')
+            bool sep = t.size() >= 2;                  // 一长串 '='：分区线，跳过继续读
+            for (wchar_t c : t) { if (c != L'=') { sep = false; break; } }
+            if (!sep)
             {
-                std::wstring key = line.substr(0, eq), val = line.substr(eq + 1);
-                uint32_t id = 0; bool ok = !key.empty();
-                for (wchar_t c : key) { if (c < L'0' || c > L'9') { ok = false; break; } id = id * 10 + (c - L'0'); }
-                if (ok && !val.empty()) { g_subs[id] = val; n++; }
+                if (!t.empty() && t[0] == L'[' && t.find(L']') != std::wstring::npos && t != L"[SubTitle]") break;
+                size_t eq = line.find(L'=');
+                if (eq != std::wstring::npos && !line.empty() && line[0] != L';')
+                {
+                    std::wstring key = line.substr(0, eq), val = line.substr(eq + 1);
+                    uint32_t id = 0; bool ok = !key.empty();
+                    for (wchar_t c : key) { if (c < L'0' || c > L'9') { ok = false; break; } id = id * 10 + (c - L'0'); }
+                    if (ok && !val.empty()) { g_subs[id] = val; if (forced) g_forced[id] = true; n++; }
+                }
             }
         }
         if (eol == std::wstring::npos) break;
@@ -954,6 +969,8 @@ static void LoadSubtitleTable()
     std::wstring text = LoadTextFileW(path);
     if (text.empty()) { Log("[TAB] empty %ls\n", path.c_str()); return; }
     Log("[TAB] language=%ls file=%ls\n", lang.empty() ? L"(none)" : lang.c_str(), path.c_str());
+    g_subs.clear();
+    g_forced.clear();
     size_t n = ParseSubtitleTable(text);
     BuildSceneFallback();
     Log("[TAB] loaded %u/%u from %ls, fallback scenes=%u\n",
@@ -2550,6 +2567,8 @@ static int ResolveKind(uint32_t scene)
     return IsBarkScene(scene) ? KIND_TALK : KIND_SPEECH;
 }
 
+static bool IdForced(uint32_t id) { return g_forced.count(id) != 0; }
+
 static bool KindEnabled(int kind)
 {
     if (kind == KIND_TALK)   return g_cfg.renderTalk;
@@ -2694,7 +2713,7 @@ static void DrainNodeEvents()
             DumpLine(ev, fit->second, type, "node");   // 只探测、不投喂
 #endif
         }
-        else if (!KindEnabled(kind))
+        else if (!KindEnabled(kind) && !IdForced(ev))
         {
 #if SC1SUB_DUMP
             DumpLine(ev, fit->second, type, "node");   // 开关关闭：抓到但不显示
@@ -2768,7 +2787,7 @@ static int __cdecl HookSendSoundRequest(void* a0, void* a1, void* a2, void* a3, 
                 // 呼喝组一律算 Talk（这些 SND 请求来自 Talk/PlaySound，不来自 Speech）
                 int  kind = isBark ? KIND_TALK : ResolveKind(scene);
                 const char* type = KindTag(kind);
-                bool enabled = KindEnabled(kind);
+                bool enabled = KindEnabled(kind) || IdForced(ev);
 
                 if (isBark)
                 {
