@@ -2678,7 +2678,7 @@ static std::atomic<DWORD>    g_lastNodeTick{0};
 //   现在改成：**钩子只写 POD 环形队列**（无锁、无 IO、无 C++ 对象），
 //   查表/日志/投喂全部由 Present 线程在 DrainNodeEvents() 里做。
 #define NODEQ_SLOTS 64
-struct NodeEv { uint32_t id; int32_t len; int32_t kind;  };
+struct NodeEv { uint32_t id; int32_t len; int32_t kind; uint32_t f14, f2c, f38, f60; };
 static NodeEv        g_nodeQ[NODEQ_SLOTS];
 static volatile LONG g_nodeW = 0;   // 写游标（SND 线程，InterlockedIncrement）
 static LONG          g_nodeR = 0;   // 读游标（Present 线程独占）
@@ -2697,6 +2697,10 @@ static void* HookNodeStart(void* dst, int len, void* src, int flag)
         // 韩版 0x6DCF `mov eax,[esi]` 同一位置 = editorId = scene<<16|row
         uint32_t ev = *(const uint32_t*)src;
         if (!ev) return ret;
+        uint32_t f14 = *(const uint32_t*)((const char*)src + 0x14);
+        uint32_t f2c = *(const uint32_t*)((const char*)src + 0x2C);
+        uint32_t f38 = *(const uint32_t*)((const char*)src + 0x38);
+        uint32_t f60 = *(const uint32_t*)((const char*)src + 0x60);
 
         // 采样节点可能晚于 Speech/Talk 调用启动：读一次「当前来源」，过期就置 0
         // （主线程会在 DrainNodeEvents 里用 scene 分组兜底）。
@@ -2710,6 +2714,10 @@ static void* HookNodeStart(void* dst, int len, void* src, int flag)
         g_nodeQ[slot].id   = ev;
         g_nodeQ[slot].len  = len;
         g_nodeQ[slot].kind = kind;
+        g_nodeQ[slot].f14  = f14;
+        g_nodeQ[slot].f2c  = f2c;
+        g_nodeQ[slot].f38  = f38;
+        g_nodeQ[slot].f60  = f60;
     }
     __except (EXCEPTION_EXECUTE_HANDLER) { }
     return ret;
@@ -2756,6 +2764,16 @@ static void DrainNodeEvents()
             ++nDiag;
             Log("[NODE?] id=%08X scene=%02X row=%u len=%d kind=%s (%s)\n",
                 ev, scene, row, len, type, (scene && scene < 0x100) ? "像 ID" : "不像 ID");
+        }
+
+        // 读取探针 v2：前 20 个节点把源采样节点的关键字段打出来，
+        // 用于判断载荷偏移是 f14/f2c/f38/f60 里的哪一个（配合 readdump 的缓冲）。
+        static int nNodeF = 0;
+        if (nNodeF < 20)
+        {
+            ++nNodeF;
+            Log("[NODEF] id=%u len=%d f14=%08X f2c=%08X f38=%08X f60=%08X\n",
+                ev, len, g_nodeQ[slot].f14, g_nodeQ[slot].f2c, g_nodeQ[slot].f38, g_nodeQ[slot].f60);
         }
 
         if (scene == 0 || scene >= 0x100) continue;
