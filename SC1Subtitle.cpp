@@ -244,6 +244,7 @@ struct SubCfg
     int  sizePx = 16;
     int  bgTransparency = 75;
     bool renderTalk = true;        // Talk(native 1408) 来源的字幕：默认开
+    bool readProbe = false;        // [RF] 读取探针：记录 LM0/SM0/SS0/ima/wav 的 ReadFile
     bool renderSpeech = false;     // Speech(native 1407) 来源的字幕：默认关
     bool unknownAsTalk = true;     // 没有 Speech/Talk 标记的事件：按 Talk 显示（默认开）
     int  lingerMs = 1000;          // 音频结束后、无新字幕时继续停留的时间：默认 1s
@@ -563,6 +564,7 @@ static void LoadConfig()
     std::wstring fontName = L"ChangBanDianSong-16-SC.ttf";
     int sizePx = 16, trans = 75;
     bool renderTalk = true, renderSpeech = false, unknownAsTalk = true;
+    bool readProbe = false;
     int lingerMs = 1000;
     double lineHeight = 1.2;
     bool debugDump = true;
@@ -636,6 +638,8 @@ static void LoadConfig()
                             lineHeight = ParseDoubleW(val, lineHeight);
                         else if (key == L"debug" || key == L"debug_dump" || key == L"dump")
                             debugDump = ParseBoolW(val, debugDump);
+                        else if (key == L"readprobe" || key == L"read_probe")
+                            readProbe = ParseBoolW(val, readProbe);
                     }
                 }
                 if (eol == std::wstring::npos) break;
@@ -657,6 +661,7 @@ static void LoadConfig()
     g_cfg.sizePx = sizePx;
     g_cfg.bgTransparency = trans;
     g_cfg.renderTalk = renderTalk;
+    g_cfg.readProbe = readProbe;
     g_cfg.renderSpeech = renderSpeech;
     g_cfg.unknownAsTalk = unknownAsTalk;
     g_cfg.lingerMs = lingerMs;
@@ -695,7 +700,7 @@ static void LoadConfig()
         g_cfg.dir.c_str(), (int)g_cfg.yamlFound,
         g_cfg.fontPath.empty() ? fontName.c_str() : g_cfg.fontPath.c_str(),
         g_cfg.sizePx, g_cfg.bgTransparency, g_bgAlpha,
-        (int)g_cfg.renderTalk, (int)g_cfg.renderSpeech, (int)g_cfg.unknownAsTalk,
+        (int)g_cfg.renderTalk, (int)g_cfg.renderSpeech, (int)g_cfg.unknownAsTalk, (int)g_cfg.readProbe,
         g_cfg.lingerMs, g_cfg.lineHeight, (int)g_cfg.debugDump,
         g_cfg.face.empty() ? L"(默认)" : g_cfg.face.c_str());
 }
@@ -1274,32 +1279,46 @@ static unsigned long long LsSegLenBySeq(unsigned long long seq)
     return len;
 }
 
-struct LsHandle { HANDLE h; char file[160]; unsigned long pos; };
+static std::atomic<uint32_t> g_lastNodeId{0};      // 读取探针：最近的采样节点 ID
+static std::atomic<DWORD>    g_lastNodeIdTick{0};  // 读取探针：该节点的时间戳
+
+struct LsHandle { HANDLE h; char file[160]; char ext[8]; unsigned long pos; };
 #define MAX_LS_HANDLES 32
 static LsHandle     g_ls[MAX_LS_HANDLES];
 static volatile LONG g_lsn = 0;
 static SRWLOCK      g_lsLock = SRWLOCK_INIT;
 
-static bool IsLs0Name(const char* p)
+// 关注的音频容器扩展名（大写入参，返回 "LS0"/"LM0"/... 或 nullptr）
+static const char* SoundExt(const char* p)
 {
-    if (!p) return false;
+    static const char* kExt[] = { "LS0", "LM0", "SM0", "SS0", "SP0", "IMA", "WAV" };
+    if (!p) return nullptr;
     size_t n = strlen(p);
-    if (n < 4) return false;
-    const char* e = p + n - 4;
-    return e[0] == '.' &&
-           (e[1] == 'L' || e[1] == 'l') &&
-           (e[2] == 'S' || e[2] == 's') && e[3] == '0';
+    if (n < 4 || p[n - 4] != '.') return nullptr;
+    char e[4];
+    for (int i = 0; i < 3; ++i)
+    {
+        char c = p[n - 3 + i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        e[i] = c;
+    }
+    e[3] = 0;
+    for (const char* x : kExt)
+        if (!strcmp(e, x)) return x;
+    return nullptr;
 }
 
 static void TrackLsHandle(HANDLE h, const char* file)
 {
-    if (h == INVALID_HANDLE_VALUE || !file || !IsLs0Name(file)) return;
+    const char* ext = SoundExt(file);
+    if (h == INVALID_HANDLE_VALUE || !file || !ext) return;
     AcquireSRWLockExclusive(&g_lsLock);
     for (LONG i = 0; i < g_lsn; ++i)
     {
         if (g_ls[i].h == h)          // 句柄复用：原地改名
         {
             strncpy_s(g_ls[i].file, file, _TRUNCATE);
+            strncpy_s(g_ls[i].ext, ext, _TRUNCATE);
             g_ls[i].pos = 0;
             ReleaseSRWLockExclusive(&g_lsLock);
             return;
@@ -1311,6 +1330,7 @@ static void TrackLsHandle(HANDLE h, const char* file)
         g_ls[n - 1].h = h;
         g_ls[n - 1].pos = 0;
         strncpy_s(g_ls[n - 1].file, file, _TRUNCATE);
+        strncpy_s(g_ls[n - 1].ext, ext, _TRUNCATE);
     }
     else InterlockedDecrement(&g_lsn);
     ReleaseSRWLockExclusive(&g_lsLock);
@@ -1384,6 +1404,7 @@ static DWORD WINAPI HookSetFilePointer(HANDLE h, LONG dist, LONG* hi, DWORD meth
 static BOOL WINAPI HookReadFile(HANDLE h, LPVOID buf, DWORD sz, LPDWORD read, LPOVERLAPPED ovl)
 {
     char file[160] = {0};
+    char ext[8] = {0};
     unsigned long long off = 0;
     bool tracked = false;
     AcquireSRWLockShared(&g_lsLock);
@@ -1391,6 +1412,7 @@ static BOOL WINAPI HookReadFile(HANDLE h, LPVOID buf, DWORD sz, LPDWORD read, LP
     if (FindLsLocked(h, &idx))
     {
         strncpy_s(file, g_ls[idx].file, _TRUNCATE);
+        strncpy_s(ext, g_ls[idx].ext, _TRUNCATE);
         off = ovl ? ((unsigned long long)ovl->Offset + ((unsigned long long)ovl->OffsetHigh << 32))
                   : (unsigned long long)g_ls[idx].pos;
         tracked = true;
@@ -1402,13 +1424,33 @@ static BOOL WINAPI HookReadFile(HANDLE h, LPVOID buf, DWORD sz, LPDWORD read, LP
     DWORD got = read ? *read : (ok ? sz : 0);
     if (tracked && got > 0)
     {
-        PushLsSeg(file, off, got);
+        bool ls0 = !strcmp(ext, "LS0");
+        if (ls0) PushLsSeg(file, off, got);
         AcquireSRWLockExclusive(&g_lsLock);
         if (FindLsLocked(h, &idx) && !ovl) g_ls[idx].pos = (unsigned long)(off + got);
         ReleaseSRWLockExclusive(&g_lsLock);
-        static volatile LONG nLsLog = 0;
-        if (InterlockedIncrement(&nLsLog) <= 40)     // v11.6：5 → 40，便于核对时间线
-            Log("[LS0] read %s +%llu size=%u\n", file, off, got);
+        if (ls0)
+        {
+            static volatile LONG nLsLog = 0;
+            if (InterlockedIncrement(&nLsLog) <= 40)
+                Log("[LS0] read %s +%llu size=%u\n", file, off, got);
+        }
+        else if (g_cfg.readProbe)
+        {
+            // 读取探针：LM0/SM0/SS0/SP0/ima/wav 的每次读，尽量带上最近的节点 ID
+            static volatile LONG nRfLog = 0;
+            if (InterlockedIncrement(&nRfLog) <= 3000)
+            {
+                DWORD tk = GetTickCount();
+                uint32_t nid = g_lastNodeId.load(std::memory_order_relaxed);
+                DWORD nt = g_lastNodeIdTick.load(std::memory_order_relaxed);
+                if (nid && (DWORD)(tk - nt) <= 500)
+                    Log("[RF] %s +%llu size=%u %s id=%u (+%ums)\n",
+                        file, off, got, ext, nid, (unsigned)(tk - nt));
+                else
+                    Log("[RF] %s +%llu size=%u %s\n", file, off, got, ext);
+            }
+        }
     }
     return ok;
 }
@@ -2683,6 +2725,8 @@ static void DrainNodeEvents()
         }
 
         if (scene == 0 || scene >= 0x100) continue;
+        g_lastNodeId.store(ev, std::memory_order_relaxed);
+        g_lastNodeIdTick.store(GetTickCount(), std::memory_order_relaxed);
         // v11.6：组头（row 0/1/2）只存在于**呼喝组**；剧情关的行 0/1/2 是真实台词
         //        （训练关 0_0_2 的开场三句就是这样），不能一律丢掉。
         if (row < 3 && IsBarkScene(scene)) continue;

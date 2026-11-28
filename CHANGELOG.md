@@ -16,6 +16,8 @@
 - 特殊放行用 `g_forced` 集合实现，两处显示过滤改为 `KindEnabled(kind) || IdForced(ev)`，
   用于 4390915 这类 Speech 台词（默认 `speech=false`）。
 - 兜底轮转（组头事件挑句子）跳过「文本=ID」的占位行。
+- 新增读取探针 `readprobe`：记录 `LM0/SM0/SS0/SP0/ima/wav` 的 ReadFile
+  （`[RF] 文件 +偏移 size=字节 扩展名 [id=最近节点]`），用于追踪呼喝等通用语音的读取路径。
 
 **代码整理**
 
