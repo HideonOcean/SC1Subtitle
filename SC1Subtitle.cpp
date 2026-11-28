@@ -695,7 +695,7 @@ static void LoadConfig()
     else if (!fontName.empty())
         g_cfg.face = fontName;                        // 已安装字体：值就是家族名
 
-    Log("[CFG] %ls  yaml=%d font=%ls size=%d transparency=%d%% (alpha=%d) talk=%d speech=%d unknown=%d "
+    Log("[CFG] %ls  yaml=%d font=%ls size=%d transparency=%d%% (alpha=%d) talk=%d speech=%d unknown=%d readprobe=%d "
         "linger=%dms line_height=%.2f debug=%d face=%ls\n",
         g_cfg.dir.c_str(), (int)g_cfg.yamlFound,
         g_cfg.fontPath.empty() ? fontName.c_str() : g_cfg.fontPath.c_str(),
