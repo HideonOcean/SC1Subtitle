@@ -1,31 +1,11 @@
 // ============================================================================
-// SC1Subtitle.asi —— 美版（Steam）细胞分裂 1 中文字幕【Present 钩 + GDI 烘字纹理】
-// ----------------------------------------------------------------------------
-// 结论链:
-//   - UC 层字幕 → 美版启动 GPF（弃用，见 工作记录 §79）
-//   - 引擎 Canvas 自绘（DrawTextC 钩）→ 引擎不回调/字体不可控（弃用）
-//   - v4 钩 IDirect3D8::CreateDevice + 后台缓冲 GetDC 自绘 → 原理错误:
-//       * IDirect3D8 vtable 只有 16 项，CreateDevice = 槽 15（旧代码写 16 = 越界）
-//       * D3D8 的 IDirect3DSurface8 没有 GetDC/ReleaseDC（那是 D3D9 才有的，
-//         槽 12/13 是 LockRect/UnlockRect）→ 后台缓冲 GDI 在 D3D8 上不可能
+// SC1Subtitle.asi —— 细胞分裂 1（Steam 美版）中文字幕插件
 //
-// 本版（v5）：抄波兰语补丁（package/Tom Clancy's Splinter Cell POL）Mok 的路线:
-//   钩 D3DDrv.dll 的【真实导出】
-//       ?Present@UD3DRenderDevice@@UAEXPAVUViewport@@@Z   (RVA 0xE390)
-//   → this = UD3DRenderDevice*，设备指针 = *(void**)((char*)this + 0x4684)
-//     （Present 自己的代码就是这么取：mov eax,[esi+0x4684] / mov ecx,[eax] /
-//       call [ecx+0x3C]  ← 槽 15 = IDirect3DDevice8::Present）
-//   → 字幕文字用【外置字体 ChangBanDianSong 12】经 GDI 画进 32bpp DIB
-//   → DIB 上传为 IDirect3DTexture8(A8R8G8B8)，用 DrawPrimitiveUP(TRIANGLESTRIP)
-//     画一个屏幕坐标四边形（BeginScene/EndScene 自己包）
-//   → 再调原 Present
-//
-// 不依赖 D3DX8.dll（那要额外随包分发），只用 d3d8 + gdi32 + user32。
-//
-// 字幕数据：运行时读 [SubTitle] 表（System/LOCALIZATION/HUD.<Language>，v11.7 起按 ini 语言选）；演示 demo=6029413。
-// 字体文件位置：系统已装 或 <exe 路径>\ChangBanDianSong-12.ttf（需先 AddFontResourceEx）
-//
-// 构建：build_asi.bat（无需额外 SDK）
+//   Present 钩（D3DDrv.dll）+ GDI 烘字 + D3D8 纹理：
+//     · 游戏内字幕：<asi>\SC1Subtitle\Subtitle.txt（语音 ID → 文本）
+//     · 过场字幕：  <asi>\SC1Subtitle\VideoSubs\<视频名>.srt（BinkOpen 时载入）
+//     · 配置：      <asi>\SC1Subtitle\SC1Subtitle.yaml
+//   构建：build_asi.bat（Win32 / MSVC）
 // ============================================================================
 #include <windows.h>
 #include <stdio.h>
@@ -38,17 +18,16 @@
 #include <algorithm>
 #include <cstring>
 #include "subtitle_bytes.h"   // 生成表：音频字节数 → 行号（只收跨关卡稳定+本 scene 唯一的）
+#include "subtitle_dur.h"     // 生成表：字幕 ID → 实测音频时长（ms）
 
 #include "MinHook.h"
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "user32.lib")
 
-// ---- 最小 D3D8 接口（无 d3d8 SDK 头），经 vtable 槽手动调用 ----
-// IDirect3DDevice8 槽位（0-based，取自 d3d8.h 实测导出顺序）:
-//   Release=2, GetBackBuffer=16, CreateTexture=20, BeginScene=34, EndScene=35,
-//   SetRenderState=50, SetTexture=61, SetTextureStageState=63, DrawPrimitiveUP=72
-// IDirect3DSurface8: Release=2, GetDesc=8
-// IDirect3DTexture8: Release=2, LockRect=16, UnlockRect=17
+// 最小 D3D8 接口：不带 SDK 头，按 vtable 槽手动调用
+// Device: Release=2 GetBackBuffer=16 CreateTexture=20 BeginScene=34 EndScene=35
+//         SetRenderState=50 SetTexture=61 SetTextureStageState=63 DrawPrimitiveUP=72
+// Surface: Release=2 GetDesc=8    Texture: Release=2 LockRect=16 UnlockRect=17
 struct D3SURF_DESC8 { DWORD Format, Type, Usage, Pool; UINT Size, MultiSampleType, Width, Height; };
 struct D3LOCKED_RECT { INT Pitch; void* pBits; };
 struct D3VIEWPORT8 { DWORD X, Y, Width, Height; float MinZ, MaxZ; };
@@ -57,9 +36,7 @@ static void** D3Vt(void* self) { return *(void***)self; }
 static HRESULT S_GetDesc(void* s, D3SURF_DESC8* d) { return ((HRESULT(__stdcall*)(void*, D3SURF_DESC8*))D3Vt(s)[8])(s, d); }
 static ULONG   S_Release(void* s)                  { return ((ULONG(__stdcall*)(void*))D3Vt(s)[2])(s); }
 static HRESULT D_GetBackBuffer(void* d, void** pbb){ return ((HRESULT(__stdcall*)(void*, UINT, UINT, void**))D3Vt(d)[16])(d, 0, 0, pbb); }
-// v11.8：设备丢失/复位检测（IDirect3DDevice8 槽 3 = TestCooperativeLevel）。
-//   复位（Alt-Tab、改分辨率、关卡切换重建后台缓冲）后缓存的纹理指针可能已失效，
-//   继续 LockRect/Draw 就是 GPF。每帧问一次，返回 DEVICELOST/DEVICENOTRESET 就作废纹理。
+// 设备丢失/复位检测（槽 3）：复位后旧纹理失效，必须作废，否则 LockRect/Draw 会 GPF。
 #define D3DERR_DEVICELOST      0x88760868L
 #define D3DERR_DEVICENOTRESET  0x88760869L
 static HRESULT D_TestCoop(void* d) { return ((HRESULT(__stdcall*)(void*))D3Vt(d)[3])(d); }
@@ -76,7 +53,7 @@ static HRESULT D_DrawPrimitiveUP(void* d, DWORD pt, UINT np, const void* vb, DWO
 static HRESULT D_SetVertexShader(void* d, DWORD h) { return ((HRESULT(__stdcall*)(void*, DWORD))D3Vt(d)[76])(d, h); }
 static HRESULT D_SetPixelShader(void* d, DWORD h)  { return ((HRESULT(__stdcall*)(void*, DWORD))D3Vt(d)[88])(d, h); }
 
-// ---- 状态保存/还原（见 DrawSubtitle：不还原会把游戏的 Z-buffer 关掉 → 穿墙看房间）----
+// ---------- 状态保存/还原（不还原会把游戏的 Z-buffer 关掉 → 穿墙）----------
 static HRESULT D_GetRenderState(void* d, DWORD s, DWORD* v) { return ((HRESULT(__stdcall*)(void*, DWORD, DWORD*))D3Vt(d)[51])(d, s, v); }
 static HRESULT D_GetTextureStageState(void* d, DWORD st, DWORD type, DWORD* v)
 { return ((HRESULT(__stdcall*)(void*, DWORD, DWORD, DWORD*))D3Vt(d)[62])(d, st, type, v); }
@@ -89,7 +66,7 @@ static HRESULT T_LockRect(void* t, UINT lv, D3LOCKED_RECT* lr, const RECT* rc, D
 static void    T_UnlockRect(void* t, UINT lv) { ((HRESULT(__stdcall*)(void*, UINT))D3Vt(t)[17])(t, lv); }
 static ULONG   T_Release(void* t) { return ((ULONG(__stdcall*)(void*))D3Vt(t)[2])(t); }
 
-// ---- D3D8 常量（取自 d3d8types.h）----
+// ---------- D3D8 常量 ----------
 #define RS_ZENABLE          7
 #define RS_ZWRITEENABLE     14
 #define RS_ALPHATESTENABLE  15
@@ -146,22 +123,14 @@ static const DWORD kTSSList[] = {
 
 #define FVF_XYZRHW_DIFFUSE_TEX1  (0x004 | 0x040 | 0x100)   /* = 0x144 */
 
-#define ASI_VERSION "1.7.0"   // 与 git tag 一致（v*.*.* 起，内部 11.x 编号停用）
-// ===================== 运行期产物目录（v1.3.0）=====================
-// 所有调试产物统一写到 **<asi目录>\dump\**：
-//   SC1Subtitle.log          日志（每次启动清空重写）
-//   dump.csv                 字幕表（每次启动清空重写，不再递增 dump_N）
-//   SC1Subtitle_crash_*.dmp  崩溃转储
-//   SC1Subtitle_crash_*.txt  崩溃文本报告
-// 三者都是 YAML `debug=true`（默认）下的产物；debug=false 时一个文件都不建。
+#define ASI_VERSION "1.7.0"   // 版本号由项目所有者决定
+// ---------- 运行期产物 ----------
+// <asi>\dump\：SC1Subtitle.log / dump.csv / 崩溃转储；debug 位掩码逐项开关（默认 log+dmp）。
 static std::wstring SelfDir();          // 定义在下方（Log 里要用）
 static std::wstring DumpDirW();         // <asi目录>\dump（首次调用时创建）
 
-// ⚠ 多线程：Log 会被 Present 线程、SND 采样钩子线程、游戏逻辑线程（SNDreq）并发调用。
-//   同一个 FILE* 并发 vfprintf/fflush = 未定义行为（堆破坏 → GPF）。
-//   SRWLOCK 可静态初始化（SRWLOCK_INIT），不需要 DllMain 里额外初始化。
-// v1.3.0：配置（debug 开关）读出来之前，日志先缓存在内存里；
-//         读到 debug=true 再落盘并回放，debug=false 直接丢弃——不会留下半个日志文件。
+// Log 会被 Present / SND 钩子 / 游戏逻辑线程并发调用 → SRWLOCK 保护。
+// 配置读出 debug 之前先缓存在内存：true 落盘回放，false 直接丢弃。
 static SRWLOCK    g_logLock = SRWLOCK_INIT;
 static FILE*      g_log = nullptr;
 static long long  g_logT0 = 0;          // 首条日志的时刻（每行前缀 [+毫秒]）
@@ -224,37 +193,49 @@ static void LogCommitConfig(bool enable)
     ReleaseSRWLockExclusive(&g_logLock);
 }
 
-// ===================== 运行期配置 SC1Subtitle.yaml（v11.3）=====================
-// 位置：<SC1Subtitle.asi 所在目录>\SC1Subtitle\SC1Subtitle.yaml
-//   font:                   字体文件名（放在本 YAML 同一目录；也接受绝对/相对路径或已安装家族名）
-//   size:                   480p 画布上的字幕像素高（默认 16；窗口变高时按 scrH/480 整数倍放大）
-//   background_transparency: 黑底透明度 0..100（默认 75 = 75% 透明，即 alpha≈64）
-//
-// 路径统一以 **ASI 自身所在目录** 为基准（不是 cwd）：游戏 cwd 可能是 exe 根，也可能是 system/，
-// 用 cwd 拼 "system\dump" 会拼出 system\system\dump（v11.0 的 bug，dump 永远写不出来）。
-// =====================================================================================
+// ---------- 运行期配置 SC1Subtitle.yaml ----------
+// 位置：<asi>\SC1Subtitle\SC1Subtitle.yaml；相对路径一律以 asi 所在目录为基准。
+// 字段见 yaml；这里只保留解析后的运行时结构。
 static HINSTANCE g_hInst = nullptr;
 static wchar_t   g_selfDir[MAX_PATH] = {0};
+
+// debug 位掩码：dump\ 下的三种产物各自独立开关
+#define DBG_LOG         1       // SC1Subtitle.log
+#define DBG_CSV         2       // dump.csv（含 LS0 读追踪）
+#define DBG_DMP         4       // 崩溃转储 *.dmp
+#define DBG_DEFAULT     (DBG_LOG | DBG_DMP)
 
 struct SubCfg
 {
     std::wstring dir;              // YAML 所在目录（字体同目录）
     std::wstring fontPath;         // 字体文件（不存在时=家族名）
     std::wstring face;             // 由 TTF name 表解析出的家族名（失败为空）
-    int  sizePx = 16;
+    int  sizePx = 14;
     int  bgTransparency = 75;
     bool renderTalk = true;        // Talk(native 1408) 来源的字幕：默认开
     bool readProbe = false;        // [RF] 读取探针：记录 LM0/SM0/SS0/ima/wav 的 ReadFile
     bool readDump = false;         // [RFDUMP] 把 SM0/LM0/IMA/WAV 的读缓冲落盘
     bool renderSpeech = false;     // Speech(native 1407) 来源的字幕：默认关
     bool unknownAsTalk = true;     // 没有 Speech/Talk 标记的事件：按 Talk 显示（默认开）
-    int  lingerMs = 1000;          // 音频结束后、无新字幕时继续停留的时间：默认 1s
+    int  lingerMs = 1000;          // 主字幕：音频结束后继续停留的时间
     double lineHeight = 1.2;       // 行高倍数（相对字体像素高）：默认 1.2
-    bool debugDump = true;         // 调试产物开关（dump\ 下的 log/csv/dmp）：默认开
+    int  debugMask = DBG_DEFAULT;  // 调试产物位掩码：1=log 2=csv 4=dmp；默认 log+dmp
+    // ---- 呼喝通道（独立框）----
+    bool barkChannel = true;       // 呼喝/通用对话单独一条渲染通道
+    int  barkSizePx = 12;          // 呼喝框字号（480p 基准）
+    int  barkTransparency = 75;    // 呼喝框黑底透明度
+    int  barkLingerMs = 500;       // 呼喝字幕在音频时长后继续停留
+    std::wstring barkWrap = L"*";  // 呼喝字幕两侧的装饰字符（空 = 不装饰）
+    // ---- 过场动画字幕（Videos\*.bik + 同名 .srt）----
+    bool videoEnabled = true;      // 是否接管过场动画字幕（false = 完全不碰视频）
+    int  videoSizePx = 14;         // 过场字幕字号（480p 基准）
+    int  videoTransparency = 75;   // 过场字幕黑底透明度
     bool yamlFound = false;
 };
 static SubCfg g_cfg;
-static int    g_bgAlpha = 64;      // 由 bgTransparency 换算（75% → 64）
+static int    g_bgAlpha = 64;        // 主字幕黑底 alpha（75% 透明 → 64）
+static int    g_barkAlpha = 64;      // 呼喝框黑底 alpha
+static int    g_videoAlpha = 64;     // 过场字幕黑底 alpha
 
 static const wchar_t* FONT_FACE_DEFAULT    = L"ChangBanDianSong 16 SC";
 static const wchar_t* FONT_FACE_CN_DEFAULT = L"\x957F\x5742\x70B9\x5B8B 16 SC";  // 长坂点宋 16 SC
@@ -293,7 +274,7 @@ static std::wstring SelfDir()
     return std::wstring(g_selfDir);
 }
 
-// <asi目录>\dump —— 日志 / dump.csv / 崩溃转储的唯一落点（v1.3.0）
+// <asi目录>\dump —— 日志 / dump.csv / 崩溃转储的唯一落点
 static std::wstring DumpDirW()
 {
     static std::wstring cached;
@@ -303,13 +284,9 @@ static std::wstring DumpDirW()
     return cached;
 }
 
-// ===================== 崩溃抓取（v1.2.0）=====================
-// 目的：GPF 时留下「异常码 + 出错地址 + 寄存器 + 模块表 + minidump」，
-//       而不是只有 UE2 那个没有调用栈的 Critical Error 对话框。
-// 约束（崩溃时进程状态可能已损坏）：
-//   - dbghelp 在**正常帧**里加载好（不放在 DllMain / 不放在崩溃处理里，避免加载器锁死锁）；
-//   - 处理函数只用定长栈缓冲 + Win32 API，不构造 C++ 对象；
-//   - busy 标志 + SEH 双保险，写文件失败就算了，绝不递归崩溃。
+// ---------- 崩溃抓取 ----------
+// GPF 时写 dump\SC1Subtitle_crash_*.{txt,dmp}。dbghelp 在正常帧里加载；
+// 处理函数只用定长缓冲 + Win32 API，busy 标志 + SEH 防止递归崩溃。
 typedef BOOL (WINAPI *PFN_MiniDumpWriteDump)(HANDLE, DWORD, HANDLE, DWORD, void*, void*, void*);
 static PFN_MiniDumpWriteDump      g_pfnMiniDump = nullptr;
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prevCrashFilter = nullptr;
@@ -396,8 +373,8 @@ static void EnsureCrashHandler()
     static bool checked = false;
     if (checked) return;
     checked = true;
-    if (!g_cfg.debugDump) { Log("[CRASH] disabled by yaml (debug=false)\n"); return; }   // dmp 也是 debug 产物
-    std::wstring d = DumpDirW();                 // v1.3.0：转储与日志/csv 同放 dump 目录
+    if (!(g_cfg.debugMask & DBG_DMP)) { Log("[CRASH] disabled by yaml (debug 无 dmp 位)\n"); return; }
+    std::wstring d = DumpDirW();                 // 转储与日志/csv 同放 dump 目录
     WideCharToMultiByte(CP_ACP, 0, d.c_str(), -1, g_crashDirA, sizeof(g_crashDirA) - 1, nullptr, nullptr);
     HMODULE dbg = LoadLibraryW(L"dbghelp.dll");
     if (dbg) g_pfnMiniDump = (PFN_MiniDumpWriteDump)GetProcAddress(dbg, "MiniDumpWriteDump");
@@ -405,7 +382,7 @@ static void EnsureCrashHandler()
     Log("[CRASH] handler ready (minidump=%s dir=%s)\n", g_pfnMiniDump ? "yes" : "no", g_crashDirA);
 }
 
-// ---- TTF/OTF name 表：取家族名（nameID 1，回退 nameID 4）----
+// ---------- TTF/OTF name 表：家族名（nameID 1，回退 4）----------
 static uint16_t Be16(const unsigned char* p) { return (uint16_t)((p[0] << 8) | p[1]); }
 static uint32_t Be32(const unsigned char* p)
 {
@@ -563,13 +540,18 @@ static void LoadConfig()
 {
     g_cfg.dir = SelfDir() + L"\\SC1Subtitle";
     std::wstring fontName = L"ChangBanDianSong-16-SC.ttf";
-    int sizePx = 16, trans = 75;
+    int sizePx = 14, trans = 75;
     bool renderTalk = true, renderSpeech = false, unknownAsTalk = true;
     bool readProbe = false;
     bool readDump = false;
     int lingerMs = 1000;
     double lineHeight = 1.2;
-    bool debugDump = true;
+    int  debugMask = DBG_DEFAULT;
+    bool videoEnabled = true;
+    bool barkChannel = true;
+    int  barkSize = 12, barkTrans = 75, barkLinger = 500;
+    std::wstring barkWrap = L"*";
+    int  videoSize = 14, videoTrans = 75;
 
     std::wstring yaml = g_cfg.dir + L"\\SC1Subtitle.yaml";
     HANDLE h = CreateFileW(yaml.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -611,12 +593,15 @@ static void LoadConfig()
                 std::wstring t = TrimW(line);
                 if (!t.empty() && t[0] != L'#')
                 {
-                    // v11.4：配置改为 key=value（也兼容旧的 key: value）
+                    // 兼容 key=value 与 key: value
                     size_t sep = t.find(L'=');
                     if (sep == std::wstring::npos) sep = t.find(L':');
                     if (sep != std::wstring::npos)
                     {
                         std::wstring key = TrimW(t.substr(0, sep));
+                        // yaml 的键写作 [键]，这里去掉方括号
+                        if (key.size() >= 2 && key.front() == L'[' && key.back() == L']')
+                            key = TrimW(key.substr(1, key.size() - 2));
                         std::wstring val = YamlValue(t.substr(sep + 1));
                         for (auto& ch : key)
                             if (ch >= L'A' && ch <= L'Z') ch = (wchar_t)(ch - L'A' + L'a');
@@ -639,11 +624,32 @@ static void LoadConfig()
                         else if (key == L"line_height" || key == L"lineheight" || key == L"line_spacing")
                             lineHeight = ParseDoubleW(val, lineHeight);
                         else if (key == L"debug" || key == L"debug_dump" || key == L"dump")
-                            debugDump = ParseBoolW(val, debugDump);
+                        {
+                            // 位掩码；兼容旧写法 true/false（true = 默认位，false = 0）
+                            if (val == L"true" || val == L"yes" || val == L"on")       debugMask = DBG_DEFAULT;
+                            else if (val == L"false" || val == L"no" || val == L"off") debugMask = 0;
+                            else                                                        debugMask = ParseIntW(val, debugMask);
+                        }
                         else if (key == L"readprobe" || key == L"read_probe")
                             readProbe = ParseBoolW(val, readProbe);
                         else if (key == L"readdump" || key == L"read_dump")
                             readDump = ParseBoolW(val, readDump);
+                        else if (key == L"video" || key == L"video_subtitle" || key == L"video_subs")
+                            videoEnabled = ParseBoolW(val, videoEnabled);
+                        else if (key == L"video_size" || key == L"video_font_size" || key == L"video_px")
+                            videoSize = ParseIntW(val, videoSize);
+                        else if (key == L"video_transparency" || key == L"video_bg_transparency")
+                            videoTrans = ParseIntW(val, videoTrans);
+                        else if (key == L"bark_channel" || key == L"bark_box" || key == L"bark_subs")
+                            barkChannel = ParseBoolW(val, barkChannel);
+                        else if (key == L"bark_size" || key == L"bark_font_size" || key == L"bark_px")
+                            barkSize = ParseIntW(val, barkSize);
+                        else if (key == L"bark_transparency" || key == L"bark_bg_transparency")
+                            barkTrans = ParseIntW(val, barkTrans);
+                        else if (key == L"bark_linger" || key == L"bark_linger_ms")
+                            barkLinger = ParseIntW(val, barkLinger);
+                        else if (key == L"bark_wrap")
+                            barkWrap = val;
                     }
                 }
                 if (eol == std::wstring::npos) break;
@@ -656,6 +662,8 @@ static void LoadConfig()
 
     if (sizePx < 6)  sizePx = 6;
     if (sizePx > 96) sizePx = 96;
+    if (barkSize < 6)  barkSize = 6;
+    if (barkSize > 96) barkSize = 96;
     if (trans < 0)   trans = 0;
     if (trans > 100) trans = 100;
     if (lingerMs < 0)    lingerMs = 0;
@@ -671,10 +679,30 @@ static void LoadConfig()
     g_cfg.unknownAsTalk = unknownAsTalk;
     g_cfg.lingerMs = lingerMs;
     g_cfg.lineHeight = lineHeight;
-    g_cfg.debugDump = debugDump;
+    g_cfg.debugMask = debugMask & (DBG_LOG | DBG_CSV | DBG_DMP);
+    g_cfg.videoEnabled = videoEnabled;
+    g_cfg.barkChannel = barkChannel;
+    g_cfg.barkSizePx = barkSize;
+    g_cfg.barkTransparency = barkTrans;
+    g_cfg.barkLingerMs = barkLinger;
+    g_cfg.barkWrap = barkWrap;
+    g_cfg.videoSizePx = videoSize;
+    g_cfg.videoTransparency = videoTrans;
+    if (barkTrans < 0) barkTrans = 0;
+    if (barkTrans > 100) barkTrans = 100;
+    if (videoTrans < 0) videoTrans = 0;
+    if (videoTrans > 100) videoTrans = 100;
+    if (barkLinger < 0) barkLinger = 0;
+    if (barkLinger > 10000) barkLinger = 10000;
     g_bgAlpha = (255 * (100 - trans) + 50) / 100;
     if (g_bgAlpha < 0) g_bgAlpha = 0;
     if (g_bgAlpha > 255) g_bgAlpha = 255;
+    g_barkAlpha = (255 * (100 - barkTrans) + 50) / 100;
+    if (g_barkAlpha < 0) g_barkAlpha = 0;
+    if (g_barkAlpha > 255) g_barkAlpha = 255;
+    g_videoAlpha = (255 * (100 - videoTrans) + 50) / 100;
+    if (g_videoAlpha < 0) g_videoAlpha = 0;
+    if (g_videoAlpha > 255) g_videoAlpha = 255;
 
     // 字体：相对路径一律以 YAML 所在目录为基准（绝对路径原样用）
     // 同目录文件名 → 找不到再补扩展名 → 仍找不到就当家族名（已安装字体）
@@ -700,19 +728,25 @@ static void LoadConfig()
     else if (!fontName.empty())
         g_cfg.face = fontName;                        // 已安装字体：值就是家族名
 
-    Log("[CFG] %ls  yaml=%d font=%ls size=%d transparency=%d%% (alpha=%d) talk=%d speech=%d unknown=%d readprobe=%d "
-        "readdump=%d linger=%dms line_height=%.2f debug=%d face=%ls\n",
+    Log("[CFG] %ls  yaml=%d font=%ls size=%d transparency=%d%% (alpha=%d) linger=%dms talk=%d speech=%d unknown=%d "
+        "readprobe=%d readdump=%d line_height=%.2f debug=%d (log=%d csv=%d dmp=%d) "
+        "bark=%d bark_size=%d bark_trans=%d bark_linger=%d bark_wrap=%ls "
+        "video=%d video_size=%d video_trans=%d face=%ls\n",
         g_cfg.dir.c_str(), (int)g_cfg.yamlFound,
         g_cfg.fontPath.empty() ? fontName.c_str() : g_cfg.fontPath.c_str(),
-        g_cfg.sizePx, g_cfg.bgTransparency, g_bgAlpha,
-        (int)g_cfg.renderTalk, (int)g_cfg.renderSpeech, (int)g_cfg.unknownAsTalk, (int)g_cfg.readProbe, (int)g_cfg.readDump,
-        g_cfg.lingerMs, g_cfg.lineHeight, (int)g_cfg.debugDump,
+        g_cfg.sizePx, g_cfg.bgTransparency, g_bgAlpha, g_cfg.lingerMs,
+        (int)g_cfg.renderTalk, (int)g_cfg.renderSpeech, (int)g_cfg.unknownAsTalk,
+        (int)g_cfg.readProbe, (int)g_cfg.readDump, g_cfg.lineHeight, g_cfg.debugMask,
+        (g_cfg.debugMask & DBG_LOG) ? 1 : 0, (g_cfg.debugMask & DBG_CSV) ? 1 : 0,
+        (g_cfg.debugMask & DBG_DMP) ? 1 : 0,
+        (int)g_cfg.barkChannel, g_cfg.barkSizePx, g_cfg.barkTransparency, g_cfg.barkLingerMs,
+        g_cfg.barkWrap.c_str(),
+        (int)g_cfg.videoEnabled, g_cfg.videoSizePx, g_cfg.videoTransparency,
         g_cfg.face.empty() ? L"(默认)" : g_cfg.face.c_str());
 }
 
 // ---------- 配置 ----------
-// demo 字幕：真实呼喝字幕已实机验证可用（v10.2，2026-11-09），故默认关闭。
-// 用途仅剩「空包/无 BARK 时验证渲染管线（位置/字号/透明度）」→ 需要时改回 6029413。
+// demo 字幕（默认关闭）：仅用于空包时验证渲染管线。
 #define DEMO_SUBTITLE_ID  0u
 #define DEMO_DURATION_MS  8000
 static const wchar_t* DEMO_FALLBACK = L"TEST SUBTITLE AAAA";
@@ -722,22 +756,15 @@ static const wchar_t* DEMO_FALLBACK = L"TEST SUBTITLE AAAA";
 #define SC1SUB_FEED 1
 #endif
 
-// 【显示策略，v10.6】组头事件（row=0/1/2，占呼喝事件的绝大多数）表里没有键，
-// 引擎也不直接告诉我们它抽中了哪一句。三轮实机下来的教训：
-//   v10.4 轮转兜底 → 有字幕，但**文本和音频对不上**；
-//   v10.5 只显示确定的 → **完全没有字幕**（用户 2026-11-09 反馈）——更糟。
-// v10.6 起：优先拿**真实行号**（三条路：LastEvent→editorId / payhead / 全长反查），
-// 三条都失败再退回轮转兜底（宁可显示、也不让屏幕空着）。
-// 把下面改成 0 = 只显示能确定行号的（宁缺勿错）。
+// 【组头兜底】row=0/1/2 的事件表里无键，引擎也不告知抽中哪句。
+// 优先取真实行号（LastEvent→editorId / payhead / 全长反查），全失败才轮转取句；
+// 宁可显示一句可能不准的，也不让屏幕空着。改成 0 = 宁缺勿错。
 #ifndef SC1SUB_GROUP_ROTATE
 #define SC1SUB_GROUP_ROTATE 1
 #endif
 
-// 【运行时开关，v10.9】采样节点钩子一旦挂上，组头轮转兜底就**必须停用**：
-// 否则 group head 先到 → 轮转放一句猜的（多半是「通知警卫。」这类高频错句）
-// → 几毫秒后 [NODE] 给出真句。虽然 PushTextExact 会抢占，但那句错的仍会闪一下。
-// 实测 v10.8：32 次精确命中 vs 6 次轮转，兜底纯属噪声。
-// 钩子没挂上（SND 版本不符）时自动退回轮转，行为与 v10.6 一致。
+// 采样节点钩子挂上后必须停用轮转：否则先闪一句猜的，几毫秒后才被真句替换。
+// 钩子没挂上（SND 版本不符）时仍退回轮转。
 static bool g_rotateFallback = (SC1SUB_GROUP_ROTATE != 0);
 
 // 【dump/dump.csv】把捕获到的每条字幕落盘（含"抓到但没上屏"的），见 DumpLine。
@@ -745,9 +772,7 @@ static bool g_rotateFallback = (SC1SUB_GROUP_ROTATE != 0);
 #define SC1SUB_DUMP 1
 #endif
 
-// 外挂字幕字体（韩版字幕 16px 规格）——与游戏内文本用的 ChangBanDianSong-12 区分开。
-// v11.1 起实际使用哪个字体 / 多大字号 / 黑底多透明，全部由 SC1Subtitle.yaml 决定
-// （见文件前部 “运行期配置” 一节）；这里的常量只是缺省值。
+// 缺省字体（yaml 的 font= 优先）。
 static const wchar_t* FONT_FILE_DEFAULT = L"ChangBanDianSong-16-SC.ttf";
 
 // ---------- [SubTitle] 表 ----------
@@ -755,12 +780,11 @@ static std::unordered_map<uint32_t, std::wstring> g_subs;
 static std::unordered_map<uint32_t, bool> g_forced;   // [$$] 特殊放行：绕过 speech/talk 开关
 static std::unordered_map<uint32_t, std::vector<uint32_t>> g_sceneIds;  // scene → 可用句 id（升序）
 static std::unordered_map<uint32_t, unsigned> g_sceneCursor;           // scene → 轮转游标
-// 组头兜底表：scene -> (最小有效 row, 对应字幕 id)；只用于日志统计 fallback scenes=N。
-// v10.4 起实际投喂走 g_sceneIds 轮转（见 LoadSubtitleTable 末尾与 HookSendSoundRequest）。
+// scene -> (最小有效 row, 对应字幕 id)；只用于日志统计 fallback scenes=N。
 static std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> g_firstRow;
 
-// ---------- 文本读取（v11.7）----------
-// 支持 UTF-16LE/BE（带 BOM）、UTF-8、ANSI；以前只按 UTF-16LE 硬解，换编码就整表读空。
+// ---------- 文本读取 ----------
+// 支持 UTF-16LE/BE（BOM）、UTF-8、ANSI。
 static std::wstring LoadTextFileW(const std::wstring& path)
 {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
@@ -794,10 +818,9 @@ static std::wstring LoadTextFileW(const std::wstring& path)
     return out;
 }
 
-// ---------- 语言扩展名（v11.7）----------
-// 游戏按 [Engine.Engine] Language=<ext> 去读 Localization\HUD.<ext>；
-// 以前插件写死 HUD.int，切成 Language=chs（文件为 *.chs）后就整表读不到 → 字幕全没了。
-// 只认 [Engine.Engine] 这一节（[Editor.EditorEngine] 也有 Language=None，不能误取）。
+// ---------- 语言扩展名 ----------
+// 游戏按 [Engine.Engine] Language=<ext> 读 Localization\HUD.<ext>；
+// 只认 [Engine.Engine] 这一节，[Editor.EditorEngine] 的 Language=None 不能误取。
 static std::wstring IniLanguage()
 {
     std::wstring self = SelfDir();
@@ -833,13 +856,8 @@ static std::wstring IniLanguage()
     return std::wstring();
 }
 
-// ---------------------------------------------------------------------------
-// 字幕表解析（格式见 docs/英韩字幕逆向总结.md）
-//   - 一行一条：<十进制 id>=<文本>
-//   - 全 '=' 行：分区线，跳过但继续读
-//   - '@@@' 行：用户标记，后面的内容不再加载
-//   - ';' 开头：注释
-// 返回本次读到的条数（同一 id 以最后一次为准）。
+// 字幕表解析：一行一条 <id>=<文本>；`;` 注释；全 '=' 行是分区线；
+// 区块标记 [##]/[@@]/[$$] 控制加载与放行（见下）。同一 id 以最后一次为准。
 static size_t ParseSubtitleTable(const std::wstring& text)
 {
     size_t sec = text.find(L"[SubTitle]");
@@ -855,10 +873,7 @@ static size_t ParseSubtitleTable(const std::wstring& text)
         size_t a = line.find_first_not_of(L" \t");
         size_t b = line.find_last_not_of(L" \t");
         std::wstring t = (a == std::wstring::npos) ? std::wstring() : line.substr(a, b - a + 1);
-        // 区块标记（必须带方括号，允许 ] 后带注释）：
-        //   [##] ... [/##]  文本分隔，正常加载
-        //   [@@] ... [/@@]  不加载
-        //   [$$] ... [/$$]  特殊放行，正常加载
+        // 区块标记：[##] 正常加载 / [@@] 不加载 / [$$] 放行（绕过来源开关）
         bool marker = false;
         if (t.rfind(L"[##]", 0) == 0 || t.rfind(L"[/##]", 0) == 0) { excluded = false; marker = true; }
         else if (t.rfind(L"[@@]", 0) == 0) { excluded = true; marker = true; }
@@ -888,8 +903,7 @@ static size_t ParseSubtitleTable(const std::wstring& text)
     return n;
 }
 
-// 组头兜底表：每个 scene 收集全部可用句子（row>=3、非占位），按 row 升序。
-// 组头事件（scene<<16|row=0/1/2）在表里无键，引擎不告诉是哪一句；轮转取句避免永远停在第一句。
+// 组头兜底表：每个 scene 收集可用句（row>=3、非占位），按 row 升序轮转。
 static void BuildSceneFallback()
 {
     g_firstRow.clear();
@@ -927,7 +941,7 @@ static void LoadSubtitleTable()
     if (self.size() > 7 && self.substr(self.size() - 7) == L"\\system")
         bases.push_back(self.substr(0, self.size() - 7));
 
-    // v11.7：按 ini 的 Language 选文件，再回退 .chs / .int，最后目录里任意 HUD.*
+    // 按 ini 的 Language 选文件，再回退 .chs / .int，最后目录里任意 HUD.*
     std::wstring lang = IniLanguage();
     std::vector<std::wstring> names;
     if (!lang.empty()) names.push_back(L"HUD." + lang);
@@ -936,7 +950,7 @@ static void LoadSubtitleTable()
 
     HANDLE h = INVALID_HANDLE_VALUE;
     std::wstring path;
-    // v1.7.0：优先读部署目录下的独立字幕表 <asi>\SC1Subtitle\Subtitle.txt。
+    // 优先读部署目录下的独立字幕表 <asi>\SC1Subtitle\Subtitle.txt。
     // 该文件由 HUD.<lang> 的 [SubTitle] 导出，`==` 之后是无音频引用的缺省 ID（不加载）。
     {
         std::wstring sub = self + L"\\SC1Subtitle\\Subtitle.txt";
@@ -990,15 +1004,28 @@ static void LoadSubtitleTable()
 // ---------- 字幕状态 ----------
 static std::wstring g_text;
 static long long g_start_ms = 0, g_dur_ms = 0;
-static unsigned long long g_durSegSeq = 0;   // v1.5.0：本条字幕绑定的 LS0 音频段
 
-// ===== 时长（字节数）→ 行号 反查（v10.5）=====
-// 表由 MAPS.LM0 目录 + HUD.int 生成（subtitle_bytes.h）。用法：组头事件拿到实测
-// 字节数后，在本 scene 内找**唯一**匹配行；找不到就不显示（宁缺勿错）。
-// bytes = 秒 × 8000（IMA 4bit/8kHz：v44 ÷ 8000 ≈ 秒，见 §42）。
-// 最近邻匹配：取距离最近的一条；**次近距至少比最近远大 2 字节**才认，否则判歧义。
-// （离线自测：精确字节数 99.1% 命中，±3 字节噪声仍有 97.8%。容差式匹配只有 74%，
-//   因为它会把「相邻两个相近长度」都算进来。见 工作记录 §九十 自测数据。）
+// 一条渲染通道的纹理缓存：主字幕（剧情/对白）与呼喝字幕各一份。
+struct TexSlot
+{
+    void* tex = nullptr;
+    int   texW = 0, texH = 0;    // 纹理分配尺寸（2 的幂）
+    int   texUW = 0, texUH = 0;  // 实际内容尺寸（UV 按这个比例取）
+    int   px = 0;                // 烘焙时的字号
+    int   scrW = 0;              // 烘焙时的屏幕宽（影响换行）
+    int   lastLineTop = 0;       // 最后一行在纹理内的 y（贴住锚点）
+    int   bgAlpha = 64;          // 黑底 alpha（随通道透明度变化要重烘）
+    bool  dirty = false;         // 文本变了，强制重烘
+    std::wstring text;
+    std::vector<std::wstring> lines;
+};
+static TexSlot g_slotMain;
+static TexSlot g_slotBark;
+static TexSlot g_slotVideo;
+
+// ---------- 时长（IMA 字节数）→ 行号反查 ----------
+// 数据来自 MAPS.LM0 + HUD（subtitle_bytes.h）；bytes = 秒 × 8000。
+// 取同 scene 内最近邻，且次近距至少差 2 字节，否则判歧义（宁缺勿错）。
 static uint32_t RowFromBytes(uint32_t scene, uint32_t bytes, bool* ambiguous)
 {
     if (ambiguous) *ambiguous = false;
@@ -1020,22 +1047,11 @@ static uint32_t RowFromBytes(uint32_t scene, uint32_t bytes, bool* ambiguous)
 }
 
 static std::atomic<bool> g_realSeen{false};   // 收到过真实字幕 → 停用 demo
-static std::atomic<bool> g_dirty{false};      // 文本变了 → 强制重烘纹理
 
-// ===================== 覆盖仲裁（v10.4，2026-11-09）=====================
-// 用户报「字幕重复显示[通知警卫]，无法正常触发其他字幕」。两个成因：
-//   ① 旧 PushSubtitle 无条件覆盖 g_text/g_start_ms —— 后一条一到，前一条立刻消失。
-//      v10.3 实机日志：一局 14 次 FEED，其中 10 次被下一条顶掉（中间没有一次
-//      text=0 心跳），呼喝间隔 ~0.3–1s，而每条估时长 2s → 永远只看得到半句。
-//   ② 组头兜底把 scene<<16|row=0/1 全部映射成「该 scene 首句」：
-//      0x54 → 5505027「通知警卫。」、0x56 → 5636099「通知警卫。」、0x60 →
-//      6291459「怎么会这样，这不对。」。而组头事件是最高频的（本局 0x54 row=0
-//      8 次、0x60 row=0 4 次），于是屏上几乎永远停在那两句相同文本上。
-//
-// 规则：
-//   A. 同文本重复触发 → **忽略**（不重定时）：不再「永远卡住」，这一句走完自然消失。
-//   B. 每条字幕**最少可见 SUB_MIN_MS**：未满就不硬切，新来的先挂起（队列深度 1）。
-//   C. 挂起超过 SUB_PEND_TTL_MS 直接丢弃 —— 过期的呼喝显示出来反而是错的。
+// ---------- 覆盖仲裁 ----------
+// A. 同文本重复触发 → 忽略（不重定时），避免永远卡在同一句；
+// B. 每条最少可见 SUB_MIN_MS，未满则挂起新句（队列深度 1）；
+// C. 挂起超过 SUB_PEND_TTL_MS 丢弃——过期的呼喝显示出来反而是错的。
 #define SUB_MIN_MS        900
 #define SUB_PEND_TTL_MS   1200
 
@@ -1052,6 +1068,8 @@ static const char*  g_pendSrc  = "unknown";   // node / sndreq
 #define SUB_DUR_MIN_MS   600
 #define SUB_DUR_MAX_MS 60000
 
+static long long ClampDurMs(long long ms);
+
 static long long SubDurMs(const std::wstring& t, float seconds)
 {
     if (seconds > 0) return (long long)(seconds * 1000);
@@ -1062,8 +1080,7 @@ static long long SubDurMs(const std::wstring& t, float seconds)
     return ms;
 }
 
-// MAPS.LM0 目录里的逐句 IMA 字节数（subtitle_bytes.h）→ 时长。
-// 覆盖率有限（539 条，主要是呼喝组），但比按字数猜准得多。
+// 查某个 ID 的 IMA 字节数（覆盖有限，但比按字数估算准）。
 static uint32_t BytesForId(uint32_t ev)
 {
     uint16_t scene = (uint16_t)(ev >> 16);
@@ -1086,13 +1103,12 @@ static void ApplySubtitle(uint32_t id, const std::wstring& text, long long durMs
                           const char* src = "unknown")
 {
     g_text = text;
-    g_dur_ms = durMs;
-    g_durSegSeq = 0;               // v1.5.0：新的一句重新认领音频段
+    // 时长 = 音频时长 + 本通道 linger（只加一次）；durMs=0 表示拿不到音频长度，按字数估算。
+    g_dur_ms = ClampDurMs((durMs > 0 ? durMs : SubDurMs(text, 0)) + g_cfg.lingerMs);
     g_start_ms = (long long)GetTickCount64();
     if (isReal) g_realSeen = true;
-    g_dirty = true;                 // 同长度不同字也要重建
-    // 注意：这里的 via=exact/fallback 表示"句子来源精度"，与 dump 的 src 列
-    //      （node/sndreq = 事件来源）不是一回事，刻意用不同字段名避免混淆。
+    g_slotMain.dirty = true;        // 同长度不同字也要重建
+    // via=句子来源精度（exact/fallback）；src=事件来源（node/sndreq），两者不同。
     Log("[FEED] %s id=%u dur=%d len=%d via=%s from=%s type=%s\n",
         isReal ? "hit" : "demo", id, (int)g_dur_ms, (int)g_text.size(),
         isFallback ? "fallback" : "exact", src, typeTag);
@@ -1102,12 +1118,17 @@ static void ApplySubtitle(uint32_t id, const std::wstring& text, long long durMs
 #endif
 }
 
+// 呼喝通道（定义在下方）
+static void PushBark(uint32_t id, const std::wstring& text, long long durMs,
+                     const char* typeTag, const char* src);
+
 // 仲裁后投喂（exact = 表里查到的具体句；isFallback = 组头兜底）
 static void PushText(uint32_t id, const std::wstring& text, long long durMs,
                      bool isReal, bool isFallback, const char* typeTag = "unknown",
-                     const char* src = "unknown")
+                     const char* src = "unknown", bool bark = false)
 {
     if (text.empty()) return;
+    if (bark && g_cfg.barkChannel) { PushBark(id, text, durMs, typeTag, src); return; }
     long long now = (long long)GetTickCount64();
     bool showing = !g_text.empty() && g_start_ms > 0
                    && now >= g_start_ms && (now - g_start_ms) < g_dur_ms;
@@ -1148,15 +1169,13 @@ static void PushText(uint32_t id, const std::wstring& text, long long durMs,
     ApplySubtitle(id, text, durMs, isReal, isFallback, typeTag, src);
 }
 
-// 【精确句专用通道，v10.9】采样节点正源给的是**确定的这一句**，优先级高于一切。
-// 场景：组头事件先到 → 轮转兜底放了一句猜的（多半是错的，例如「通知警卫。」）
-//       → 几毫秒后采样节点给出真正的句子 → 若走普通 PushText，会因「未满 900ms」
-//       被挂起甚至超时丢弃，屏上就一直错着。
-// 所以精确句：① 直接替换（不受 SUB_MIN_MS 约束）；② 顺带清掉挂起项。
+// 精确句通道：采样节点给出的是确定句，直接替换（不受 SUB_MIN_MS 约束）并清挂起项。
 static void PushTextExact(uint32_t id, const std::wstring& text, long long durMs,
-                          const char* typeTag = "unknown", const char* src = "unknown")
+                          const char* typeTag = "unknown", const char* src = "unknown",
+                          bool bark = false)
 {
     if (text.empty()) return;
+    if (bark && g_cfg.barkChannel) { PushBark(id, text, durMs, typeTag, src); return; }
     if (!g_text.empty() && text == g_text)
     {
         g_realSeen = true;
@@ -1166,22 +1185,86 @@ static void PushTextExact(uint32_t id, const std::wstring& text, long long durMs
     ApplySubtitle(id, text, durMs, true, false, typeTag, src);
 }
 
-// ===================== dump/dump.csv（v1.3.0）+ LS0 音频段追踪 =====================
-// 用户口径：
-//   - 固定写 <asi目录>\dump\dump.csv，每次启动 CREATE_ALWAYS 清空重写；
-//   - 列：id,text,type,audio,t_ms,audio_ms,src
-//       t_ms      = 这条字幕被投喂的时刻（相对 dump 起始，毫秒）
-//       audio_ms  = 认领到的音频段起始时刻（相对 dump 起始；无音频为空）
-//       src       = node（采样节点正源）/ sndreq（SND 请求兜底）/ unknown
-//   - YAML `debug: false` 关闭（默认开）。
-//
-// v11.6 两个关键修正：
-//   1) **音频配对按段序号 1:1**：LS0 的每次 ReadFile 先按偏移合并成"段"，字幕行按到达顺序
-//      认领「自己时刻之后最早的一段未用音频」。旧规则（只记最近一次读、先挂起先拿）会让
-//      错句抢走音频、真句写成 (NULL)。
-//   2) **正文观点写入 dump**：t_ms/audio_ms 两列直接回答"字幕请求时刻 vs 实际读音频时刻"
-//      谁先谁后，不必再从没有时间戳的日志里猜。
-// 呼喝预载在 MAPS.SM0 时没有 LS0 读 → 音频列就是 (NULL)（诚实结果）。
+// ---------- 呼喝通道（独立渲染框） ----------
+// bark/通用对话不再占用主字幕通道：它只顶掉自己的框。
+static std::wstring g_barkText;
+static long long    g_barkStart = 0, g_barkDur = 0;
+static std::wstring g_barkPendText;
+static uint32_t     g_barkPendId = 0;
+static long long    g_barkPendAt = 0, g_barkPendDur = 0;
+static bool         g_barkPendOn = false;
+static const char*  g_barkPendType = "talk";
+static const char*  g_barkPendSrc  = "unknown";
+#define BARK_MIN_MS      600
+#define BARK_PEND_TTL_MS 1000
+
+static std::wstring BarkDecorated(const std::wstring& t)
+{
+    if (g_cfg.barkWrap.empty()) return t;
+    return g_cfg.barkWrap + t + g_cfg.barkWrap;
+}
+
+static void ApplyBark(uint32_t id, const std::wstring& text, long long durMs,
+                      const char* typeTag, const char* src)
+{
+    g_barkText = BarkDecorated(text);
+    // 同主字幕：音频时长 + 呼喝通道自己的 linger（主字幕 linger 不再叠加）
+    g_barkDur = (durMs > 0 ? durMs : SubDurMs(text, 0)) + g_cfg.barkLingerMs;
+    if (g_barkDur < 800)   g_barkDur = 800;
+    if (g_barkDur > 10000) g_barkDur = 10000;
+    g_barkStart = (long long)GetTickCount64();
+    g_slotBark.dirty = true;
+    g_realSeen = true;
+    Log("[FEED] bark id=%u dur=%d len=%d from=%s\n", id, (int)g_barkDur, (int)text.size(), src);
+#if SC1SUB_DUMP
+    DumpLine(id, text, typeTag, src);
+#endif
+}
+
+static void PushBark(uint32_t id, const std::wstring& text, long long durMs,
+                     const char* typeTag, const char* src)
+{
+    if (text.empty()) return;
+    long long now = (long long)GetTickCount64();
+    bool showing = !g_barkText.empty() && g_barkStart > 0 && now >= g_barkStart &&
+                   (now - g_barkStart) < g_barkDur;
+    if (showing && g_barkText == BarkDecorated(text)) return;   // 同句仍在屏上
+    if (!showing)
+    {
+        g_barkPendOn = false;
+        ApplyBark(id, text, durMs, typeTag, src);
+        return;
+    }
+    if (now - g_barkStart < BARK_MIN_MS)
+    {
+        g_barkPendText = text; g_barkPendId = id; g_barkPendAt = now;
+        g_barkPendDur = durMs; g_barkPendOn = true;
+        g_barkPendType = typeTag; g_barkPendSrc = src;
+        g_realSeen = true;
+        return;
+    }
+    g_barkPendOn = false;
+    ApplyBark(id, text, durMs, typeTag, src);
+}
+
+static void PumpBark(long long now)
+{
+    if (!g_barkPendOn) return;
+    if (now - g_barkPendAt > BARK_PEND_TTL_MS) { g_barkPendOn = false; return; }
+    bool showing = !g_barkText.empty() && g_barkStart > 0 && now >= g_barkStart &&
+                   (now - g_barkStart) < g_barkDur;
+    if (showing && now - g_barkStart < BARK_MIN_MS) return;
+    uint32_t id = g_barkPendId; std::wstring t = g_barkPendText;
+    long long dur = g_barkPendDur;
+    const char* type = g_barkPendType;
+    const char* src  = g_barkPendSrc;
+    g_barkPendOn = false;
+    ApplyBark(id, t, dur, type, src);
+}
+
+// ---------- dump/dump.csv + LS0 音频段追踪 ----------
+// 列：id,text,type,audio,t_ms,audio_ms,src（debug=false 时关闭）。
+// 音频按段序号 1:1 配对：每行认领「本行时刻之后最早的一段未用 LS0 音频」。
 static std::wstring g_dumpPath;
 static CRITICAL_SECTION g_dumpLock;
 static bool         g_dumpLockInit = false;
@@ -1201,11 +1284,8 @@ static DumpPending g_dumpPending[DUMP_PENDING_MAX];
 static int          g_dumpPendHead = 0;
 static int          g_dumpPendCount = 0;
 
-// ---------- LS0 读追踪（只记 .LS0；SS0 是环境层，按 §7c 不绑）----------
-// v11.6：不再「只记最近一次读」。改为**按到达顺序的音频段队列**：
-//   - 同一文件、偏移连续（off <= last.off + last.len + 64）的 Read 视为同一段的续读 → 合并；
-//   - dump 配对改成按段序号 1:1：每一行认领「本行时刻之后最早的一段未被认领的音频」。
-//   旧规则（只要最近一次读、先挂起的行先拿）会让错句抢走音频、真句反而 (NULL)。
+// ---------- LS0 读追踪 ----------
+// 按到达顺序记音频段：同一文件、偏移连续的 Read 合并为一段。
 struct LsSeg
 {
     char file[160];
@@ -1250,38 +1330,6 @@ static void PushLsSeg(const char* file, unsigned long long off, unsigned long lo
     }
     g_lsSeg[g_lsSegCount++] = s;
     ReleaseSRWLockExclusive(&g_ls0Lock);
-}
-
-// v1.5.0：按「本条字幕对应的 LS0 音频段」字节数校正显示时长。
-//   LS0 是 IMA 8kHz 单声道，实测 8000 字节 ≈ 1 秒（与 subtitle_bytes.h 同一换算）。
-//   长句（如 4063248，131 字）按字数估算会被 10s 上限截断，音频却有 13s；
-//   这里改成「音频还在读就一直延长」，段落读完即为真实时长。
-// 认领「本行开始后 1 秒内出现的第一段音频」的序号（只读，不碰 dump 的 used 标记）
-static unsigned long long ClaimDurationSeg(long long startMs)
-{
-    unsigned long long seq = 0;
-    AcquireSRWLockShared(&g_ls0Lock);
-    for (int i = 0; i < g_lsSegCount; ++i)
-    {
-        const LsSeg& s = g_lsSeg[i];
-        if (s.tick < startMs - 300) continue;
-        if (s.tick > startMs + 1000) break;
-        seq = s.seq;
-        break;
-    }
-    ReleaseSRWLockShared(&g_ls0Lock);
-    return seq;
-}
-
-static unsigned long long LsSegLenBySeq(unsigned long long seq)
-{
-    unsigned long long len = 0;
-    if (!seq) return 0;
-    AcquireSRWLockShared(&g_ls0Lock);
-    for (int i = 0; i < g_lsSegCount; ++i)
-        if (g_lsSeg[i].seq == seq) { len = g_lsSeg[i].len; break; }
-    ReleaseSRWLockShared(&g_ls0Lock);
-    return len;
 }
 
 static std::atomic<uint32_t> g_lastNodeId{0};      // 读取探针：最近的采样节点 ID
@@ -1549,7 +1597,8 @@ static void PatchModuleIatSafe(HMODULE m)
 
 static void EnsureIatHooks()
 {
-    if (!g_cfg.debugDump) return;
+    // 只有需要 LS0 读追踪（csv 配对）或读探针时才装
+    if (!(g_cfg.debugMask & DBG_CSV) && !g_cfg.readProbe && !g_cfg.readDump) return;
     static HMODULE seen[4] = { nullptr, nullptr, nullptr, nullptr };
     static const wchar_t* mods[4] = {
         L"SNDDSound3DDLL_VBR.dll", L"SNDext_VBR.dll", L"SNDdbgV.dll", L"Core.dll"
@@ -1558,7 +1607,7 @@ static void EnsureIatHooks()
     {
         HMODULE m = GetModuleHandleW(mods[i]);
         if (!m || m == seen[i]) continue;          // 没加载 / 还是同一个模块
-        if (seen[i])                                // v1.2.0：模块被卸载重载 → 旧 IAT 补丁已失效，重打
+        if (seen[i])                                // 模块重载 → 旧 IAT 补丁失效，重打
             Log("[IAT] %ls reloaded %p -> %p, re-patch\n", mods[i], (void*)seen[i], (void*)m);
         seen[i] = m;
         PatchModuleIatSafe(m);
@@ -1593,9 +1642,7 @@ static void CsvAppendA(std::string& out, const char* s)
     out += '"';
 }
 
-// v11.6：段序号 1:1 认领。
-//   行 A 认领「A 时刻之后最早的一段未用音频」，行 B 只能拿更晚的一段——顺序天然对齐。
-//   允许 300ms 的提前量（引擎可能先读后报字幕）。
+// 段序号 1:1 认领：每行拿「本行之后最早的一段未用音频」，允许 300ms 提前量。
 static bool PendingAudio(long long lineTick, char* out, size_t outSz,
                          unsigned long long* segSeq, long long* segTick)
 {
@@ -1626,7 +1673,7 @@ static bool PendingAudio(long long lineTick, char* out, size_t outSz,
 
 static long long g_dumpT0 = 0;   // dump 起始时刻（t_ms / audio_ms 的相对基准）
 
-// v11.6 新列：t_ms（字幕行时刻）、audio_ms（认领到的音频段时刻）、src（node/sndreq/unknown）
+// 列：t_ms（字幕行时刻）、audio_ms（音频段时刻）、src（node/sndreq/unknown）
 static bool WriteRowLocked(uint32_t id, const std::wstring& text, const char* type,
                            const char* audio, long long lineTick, long long audioTick,
                            const char* src)
@@ -1692,10 +1739,10 @@ static void DumpInit()
     if (g_dumpLockInit) return;
     InitializeCriticalSection(&g_dumpLock);
     g_dumpLockInit = true;
-    g_dumpEnabled = g_cfg.debugDump;
-    if (!g_dumpEnabled) { Log("[DUMP] disabled by yaml (debug=false)\n"); return; }
+    g_dumpEnabled = (g_cfg.debugMask & DBG_CSV) != 0;
+    if (!g_dumpEnabled) { Log("[DUMP] disabled by yaml (debug 无 csv 位)\n"); return; }
 
-    // v1.3.0：固定 dump\dump.csv，每次启动清空重写（不再 dump_N 递增）
+    // 固定 dump\dump.csv，每次启动清空重写
     g_dumpPath = DumpDirW() + L"\\dump.csv";
     g_dumpT0 = (long long)GetTickCount64();
 
@@ -1775,7 +1822,7 @@ static void PumpPending(long long now)
     uint32_t id = g_pendId; std::wstring t = g_pendText; bool fb = g_pendFb;
     const char* type = g_pendType;
     const char* src = g_pendSrc;
-    long long dur = g_pendDur > 0 ? g_pendDur : SubDurMs(t, 0);
+    long long dur = g_pendDur;          // 0 = 未知，ApplySubtitle 会按字数估算
     g_pendOn = false;
     ApplySubtitle(id, t, dur, true, fb, type, src);
 }
@@ -1791,21 +1838,19 @@ static void DemoPush()
 #endif
 }
 
-// ---------- 字体（字号随窗口高度缩放）----------
-// 字体文件 / 480p 字号来自 SC1Subtitle.yaml（缺省 ChangBanDianSong-16-SC / 16）。
-// 目标：size px @ 480 高（韩版 640x480 画布上的字幕规格），窗口变大时等比放大；
-// 【吸附到 size 的整数倍】——像素字体只有在设计尺寸的整数倍下才锐利。
-// （若换成非该设计尺寸的字体，请把 size 填成字体的设计字号。）
+// ---------- 字体 ----------
+// 字号来自 yaml 的 size（480p 基准），按窗口缩放后吸附到 size 的整数倍，
+// 像素字体只有整数倍才锐利。
 #define SUB_FONT_BASE_H   480
 
 static HFONT g_font   = nullptr;
 static int   g_fontPx = 0;          // 当前字体实际像素高（0 = 未建）
 
-static int SubFontPx(int scrW, int scrH)
+static int SubFontPx(int scrW, int scrH, int baseIn = 0)
 {
     // 相对窗口大小：取「宽度系数 / 高度系数」的较小者（16:9/4:3 与高度等价，
     // 超宽屏不会被宽度放大），再吸附到 base 的整数倍保持像素字体锐利。
-    int base = g_cfg.sizePx > 0 ? g_cfg.sizePx : 16;
+    int base = baseIn > 0 ? baseIn : (g_cfg.sizePx > 0 ? g_cfg.sizePx : 14);
     double sx = (scrW > 0) ? (double)scrW / 640.0 : 1.0;
     double sy = (scrH > 0) ? (double)scrH / 480.0 : 1.0;
     double scale = sx < sy ? sx : sy;
@@ -1894,10 +1939,6 @@ static void*   g_bits   = nullptr;
 static int     g_dibW   = 0, g_dibH = 0;
 
 static void* g_dev    = nullptr;   // 当前 device（用于失效旧纹理）
-static void* g_tex    = nullptr;
-static int   g_texW   = 0, g_texH = 0;   // 纹理分配尺寸（2 的幂）
-static int   g_texUW  = 0, g_texUH = 0;  // 实际内容尺寸（UV 按这个比例取）
-static std::wstring g_texText;
 
 static int NextPow2(int v)
 {
@@ -1906,15 +1947,11 @@ static int NextPow2(int v)
     return p;
 }
 
-// 把「黑底白字」DIB 转成 A8R8G8B8：
-//   底色（黑）→ A=g_bgAlpha（由 YAML 的 background_transparency 换算，75% 透明 → 约 64）；
-//   字形（白）→ A=255（不透明）。
-//   按亮度插值，抗锯齿边缘自然过渡。RGB 保持 DIB 原值（黑底/白字）。
+// 黑底白字 DIB → A8R8G8B8：底色 A=g_bgAlpha，字形 A=255，按亮度插值。
 #define SUB_FG_ALPHA   255     // 字不透明
 
-static void DibToArgb(int w, int h, const void* bits, int pitch, void* dst, int dpitch)
+static void DibToArgb(int w, int h, const void* bits, int pitch, void* dst, int dpitch, int bgA)
 {
-    const int bgA = g_bgAlpha;
     for (int y = 0; y < h; ++y)
     {
         const uint32_t* s = (const uint32_t*)((const char*)bits + (size_t)y * pitch);
@@ -1957,10 +1994,6 @@ static bool EnsureDib(int w, int h)
     return true;
 }
 
-static int g_texPx = 0;      // 烘焙该纹理时用的字号（窗口变化要重建）
-static int g_texScrW = 0;    // 烘焙该纹理时的屏幕宽（换行结果与它有关）
-static int g_texLastLineTop = 0;   // 最后一行文字在纹理内的 y（DrawSubtitle 用它贴住 440/480）
-static std::vector<std::wstring> g_lines;
 
 // 中文标点不能出现在行首（简单禁则）：宁可让这一行多一个字符，也不把标点甩到下一行
 static bool IsNoStartChar(wchar_t c)
@@ -2048,14 +2081,16 @@ static void WrapText(HDC dc, const std::wstring& text, int maxW,
     if (out.empty()) out.push_back(L"");
 }
 
-static bool BuildTexture(void* dev, int scrW, int scrH)
+static bool BuildTexture(void* dev, int scrW, int scrH, const std::wstring& text, TexSlot& s,
+                         int basePx, int bgAlpha)
 {
-    int px = SubFontPx(scrW, scrH);
+    int px = SubFontPx(scrW, scrH, basePx);
     if (!EnsureFont(px)) return false;
 
-    // 同一句 + 同一字号 + 同一屏幕宽只烘一次（每帧重排 GDI + 重传纹理纯属浪费）
-    if (g_dirty.exchange(false)) g_texText.clear();
-    if (g_tex && g_texText == g_text && g_texW > 0 && g_texPx == px && g_texScrW == scrW)
+    // 同一句 + 同一字号 + 同一黑底 + 同一屏幕宽只烘一次
+    if (s.dirty) { s.dirty = false; s.text.clear(); }
+    if (s.tex && s.text == text && s.texW > 0 && s.px == px && s.scrW == scrW
+        && s.bgAlpha == bgAlpha)
         return true;
 
     // 量文字/换行：用屏幕 DC（不选中任何资源），避免随后的 EnsureDib 重建设备 DC
@@ -2065,7 +2100,7 @@ static bool BuildTexture(void* dev, int scrW, int scrH)
 
     // 黑底四周留白（纯视觉，让黑框像一条字幕条而不是紧贴字形）；随字号缩放
     const int PAD_X = px / 2 + 2, PAD_Y = px / 6 + 2;
-    // 字幕框：左右各留窗口 10%，最多占 80%（v11.4 用户口径；防触边）
+    // 字幕框最多占窗口 80%（左右各留 10%，防触边）
     int boxW = scrW > 0 ? (scrW * 80) / 100 : 512;
     int margin = px;
     int maxTextW = boxW - margin * 2;
@@ -2075,11 +2110,11 @@ static bool BuildTexture(void* dev, int scrW, int scrH)
     if (maxTextW > maxContentW) maxTextW = maxContentW;
 
     int linePitch = 0, lineTextH = 0;
-    WrapText(measure, g_text, maxTextW, g_lines, &linePitch, &lineTextH);
+    WrapText(measure, text, maxTextW, s.lines, &linePitch, &lineTextH);
 
     std::vector<int> lineW;
     int maxLineW = 0;
-    for (auto& ln : g_lines)
+    for (auto& ln : s.lines)
     {
         SIZE z = {0, 0};
         if (!ln.empty()) GetTextExtentPoint32W(measure, ln.c_str(), (int)ln.size(), &z);
@@ -2089,7 +2124,7 @@ static bool BuildTexture(void* dev, int scrW, int scrH)
     SelectObject(measure, oldF);
     ReleaseDC(nullptr, measure);
 
-    int nLines = (int)g_lines.size();
+    int nLines = (int)s.lines.size();
     if (nLines < 1) nLines = 1;
     int tw = maxLineW + PAD_X * 2;
     int th = (nLines - 1) * linePitch + lineTextH + PAD_Y * 2;
@@ -2097,10 +2132,9 @@ static bool BuildTexture(void* dev, int scrW, int scrH)
     if (th < 8) th = 8;
     if (scrW > 0 && tw > scrW) tw = scrW;
     if (scrH > 0 && th > scrH) th = scrH;
-    g_texLastLineTop = PAD_Y + (nLines - 1) * linePitch;
+    s.lastLineTop = PAD_Y + (nLines - 1) * linePitch;
 
-    // D3D8 有设备要求纹理尺寸为 2 的幂（D3DPTEXTURECAPS_POW2）→ 分配用 NextPow2，内容只占左上角，
-    // 采样时按 tw/g_texW、th/g_texH 缩 UV
+    // D3D8 要求纹理尺寸为 2 的幂：分配用 NextPow2，内容只占左上角，UV 按比例缩。
     int texW = NextPow2(tw), texH = NextPow2(th);
     if (texW > 2048) texW = 2048;
     if (texH > 1024) texH = 1024;
@@ -2115,63 +2149,64 @@ static bool BuildTexture(void* dev, int scrW, int scrH)
     SetTextColor(g_mdc, RGB(255, 255, 255));
     SetTextAlign(g_mdc, TA_TOP | TA_LEFT);
     GdiFlush();
-    for (int i = 0; i < (int)g_lines.size(); ++i)
+    for (int i = 0; i < (int)s.lines.size(); ++i)
     {
         int lx = (tw - lineW[i]) / 2;
         if (lx < PAD_X) lx = PAD_X;
         TextOutW(g_mdc, lx, PAD_Y + i * linePitch,
-                 g_lines[i].c_str(), (int)g_lines[i].size());
+                 s.lines[i].c_str(), (int)s.lines[i].size());
     }
     GdiFlush();
 
     // 建/重建纹理
-    if (g_tex && (g_texW != texW || g_texH != texH))
+    if (s.tex && (s.texW != texW || s.texH != texH))
     {
-        T_Release(g_tex); g_tex = nullptr; g_texW = g_texH = 0;
+        T_Release(s.tex); s.tex = nullptr; s.texW = s.texH = 0;
     }
-    if (!g_tex)
+    if (!s.tex)
     {
         void* t = nullptr;
         HRESULT hr = D_CreateTexture(dev, (UINT)texW, (UINT)texH, 1, 0, FMT_A8R8G8B8, POOL_MANAGED, &t);
         if (FAILED(hr) || !t) { Log("[TEX] CreateTexture fail hr=%08X w=%d h=%d\n", (unsigned)hr, texW, texH); return false; }
-        g_tex = t; g_texW = texW; g_texH = texH;
+        s.tex = t; s.texW = texW; s.texH = texH;
     }
 
     D3LOCKED_RECT lr = {0, nullptr};
-    HRESULT hl = T_LockRect(g_tex, 0, &lr, nullptr, 0);
+    HRESULT hl = T_LockRect(s.tex, 0, &lr, nullptr, 0);
     if (FAILED(hl) || !lr.pBits) { Log("[TEX] LockRect fail hr=%08X\n", (unsigned)hl); return false; }
     // 先把整张纹理清零：内容只占左上角，线性采样在边界会读到邻居像素
-    ZeroMemory(lr.pBits, (size_t)lr.Pitch * (size_t)g_texH);
-    DibToArgb(tw, th, g_bits, g_dibW * 4, lr.pBits, lr.Pitch);
-    T_UnlockRect(g_tex, 0);
+    ZeroMemory(lr.pBits, (size_t)lr.Pitch * (size_t)s.texH);
+    DibToArgb(tw, th, g_bits, g_dibW * 4, lr.pBits, lr.Pitch, bgAlpha);
+    T_UnlockRect(s.tex, 0);
 
-    g_texUW = tw; g_texUH = th;
-    g_texText = g_text;
-    g_texPx = px;
-    g_texScrW = scrW;
+    s.texUW = tw; s.texUH = th;
+    s.text = text;
+    s.px = px;
+    s.scrW = scrW;
+    s.bgAlpha = bgAlpha;
     static int n = 0;
-    if (n++ < 8) Log("[TEX] built %dx%d (tex %dx%d) px=%d lines=%d len=%d scr=%dx%d\n",
-                     tw, th, g_texW, g_texH, px, (int)g_lines.size(), (int)g_text.size(), scrW, scrH);
+    if (n++ < 10) Log("[TEX] built %dx%d (tex %dx%d) px=%d lines=%d len=%d scr=%dx%d\n",
+                      tw, th, s.texW, s.texH, px, (int)s.lines.size(), (int)text.size(), scrW, scrH);
     return true;
 }
 
 // 顶点：XYZRHW + DIFFUSE + TEX1
 struct Vtx { float x, y, z, rhw; DWORD color; float u, v; };
 
-static bool DrawSubtitle(void* dev, int scrW, int scrH)
+// 把已烘好的纹理画到 (居中, topY)；返回实际顶部坐标与高度。
+static bool DrawSlot(void* dev, int scrW, int scrH, TexSlot& s, int topY, int* outTop, int* outH)
 {
-    if (!BuildTexture(dev, scrW, scrH)) return false;
+    if (!s.tex) return false;
 
-    int cw = g_texUW > 0 ? g_texUW : g_texW;   // 内容尺寸（纹理左上角）
-    int ch = g_texUH > 0 ? g_texUH : g_texH;
+    int cw = s.texUW > 0 ? s.texUW : s.texW;   // 内容尺寸（纹理左上角）
+    int ch = s.texUH > 0 ? s.texUH : s.texH;
     // UV 上限 = 内容占比（纹理是 2 的幂，内容只占左上角）
-    float uMax = g_texW > 0 ? (float)cw / (float)g_texW : 1.0f;
-    float vMax = g_texH > 0 ? (float)ch / (float)g_texH : 1.0f;
+    float uMax = s.texW > 0 ? (float)cw / (float)s.texW : 1.0f;
+    float vMax = s.texH > 0 ? (float)ch / (float)s.texH : 1.0f;
 
-    // 位置照韩版：640x480 画布里的 SetPos(320,440) → X 居中、Y = 440/480 = 91.67%。
-    // 多行时**最后一行**仍贴在 440/480 这个位置，其余行向上长（不会掉出屏幕）。
+    // X 居中；topY 由调用方按锚点算好。
     int x = (scrW - cw) / 2;
-    int y = (int)((float)scrH * (440.0f / 480.0f)) - g_texLastLineTop;
+    int y = topY;
     if (y + ch > scrH) y = scrH - ch;
     if (y < 0) y = 0;
 
@@ -2223,7 +2258,7 @@ static bool DrawSubtitle(void* dev, int scrW, int scrH)
 
     D_SetPixelShader(dev, 0);
     D_SetVertexShader(dev, FVF_XYZRHW_DIFFUSE_TEX1);   // D3D8：设 FVF 就是 SetVertexShader
-    D_SetTexture(dev, 0, g_tex);
+    D_SetTexture(dev, 0, s.tex);
     HRESULT hr = D_DrawPrimitiveUP(dev, PT_TRIANGLESTRIP, 2, v, sizeof(Vtx));
 
     if (began) D_EndScene(dev);
@@ -2236,27 +2271,21 @@ static bool DrawSubtitle(void* dev, int scrW, int scrH)
     for (int i = 0; i < RS_COUNT; ++i)  D_SetRenderState(dev, kRSList[i], oldRS[i]);
     for (int i = 0; i < TSS_COUNT; ++i) D_SetTextureStageState(dev, 0, kTSSList[i], oldTSS[i]);
 
-    static int n = 0;
-    if (n++ < 3) Log("[DRAW] ok hr=%08X x=%d y=%d w=%d h=%d scr=%dx%d vs=%08X ps=%08X\n",
-                     (unsigned)hr, x, y, g_texW, g_texH, scrW, scrH, (unsigned)oldVS, (unsigned)oldPS);
+    if (outTop) *outTop = y;
+    if (outH) *outH = ch;
+    static int n = 0, nf = 0;
+    if (n++ < 4) Log("[DRAW] ok hr=%08X x=%d y=%d tex=%dx%d scr=%dx%d vs=%08X ps=%08X\n",
+                     (unsigned)hr, x, y, s.texW, s.texH, scrW, scrH, (unsigned)oldVS, (unsigned)oldPS);
+    if (FAILED(hr) && nf++ < 10)
+        Log("[DRAW] fail hr=%08X began=%d x=%d y=%d scr=%dx%d\n",
+            (unsigned)hr, (int)began, x, y, scrW, scrH);
     return SUCCEEDED(hr);
 }
 
-// ---------- 前向声明 ----------
-static void EnsureEchelonProbes();
-static void EnsureSndHook();
-static bool DrawSubtitle(void* dev, int scrW, int scrH);
-
-// SEH 兜底：任何异常都不许冒泡到游戏（钩子里的异常会直接 GPF 掉整个进程）。
-// 放在无析构对象的薄包装里，避免 __try 与 C++ 展开冲突（C2712）。
-static void DrainNodeEvents();     // 定义在采样节点钩子一节（文件后半）
-
-static bool DrawSubtitleGuarded(void* dev, int scrW, int scrH)
+static bool DrawSlotGuarded(void* dev, int scrW, int scrH, TexSlot& s, int topY,
+                            int* outTop, int* outH)
 {
-    __try
-    {
-        return DrawSubtitle(dev, scrW, scrH);
-    }
+    __try { return DrawSlot(dev, scrW, scrH, s, topY, outTop, outH); }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
         Log("[DRAW] SEH caught code=%08X\n", GetExceptionCode());
@@ -2264,28 +2293,467 @@ static bool DrawSubtitleGuarded(void* dev, int scrW, int scrH)
     }
 }
 
-// ---------- Present hook（v11.8 重构：设备状态/屏幕尺寸/帧工作拆开 + SEH 兜底）----------
+// 烘焙 + 按 480p 锚点（440 = 91.67%）画到指定槽。
+static bool DrawTextAt(void* dev, int scrW, int scrH, const std::wstring& text,
+                       TexSlot& s, int anchor480, int* outTop, int* outH, int basePx,
+                       int bgAlpha)
+{
+    if (!BuildTexture(dev, scrW, scrH, text, s, basePx, bgAlpha)) return false;
+    int baseline = (int)((float)scrH * ((float)anchor480 / 480.0f));
+    int y = baseline - s.lastLineTop;
+    return DrawSlotGuarded(dev, scrW, scrH, s, y, outTop, outH);
+}
+
+// ---------- 前向声明 ----------
+static void EnsureEchelonProbes();
+static void EnsureSndHook();
+
+// SEH 兜底：钩子里的异常必须拦下，不能冒泡成游戏 GPF。
+// 薄包装里不放 C++ 对象，避免 __try 与展开冲突（C2712）。
+static void DrainNodeEvents();     // 定义在采样节点钩子一节（文件后半）
+
+// ============================================================================
+// 过场动画字幕：Videos\*.bik + 同名 .srt
+// ----------------------------------------------------------------------------
+// 不重编码视频；IAT 钩 D3DDrv 对 binkw32 的导入，按 FrameNum 取句，
+// 复用游戏内字幕的绘制管线在 Present 前叠字。
+//   _BinkOpen@8            文件名 -> <SC1Subtitle>\VideoSubs\<名>.srt
+//   _BinkCopyToBuffer@28   读 BINK+0x0C FrameNum（窗口/贴图播放走 Rect 版）
+//   _BinkCopyToBufferRect@44
+//   _BinkClose@4           清空
+// BINK：+0x00 Width +0x04 Height +0x08 Frames +0x0C FrameNum；
+// 帧率取 .bik 头 +0x1C 分子 / +0x20 分母。
+// ============================================================================
+struct VidCue { double a, b; std::wstring text; };
+struct VidState
+{
+    std::vector<VidCue> cues;
+    double fps = 0.0;
+    std::wstring base;             // 当前视频名（不含目录/扩展名）
+};
+static SRWLOCK       g_vidLock = SRWLOCK_INIT;
+static VidState      g_vid;
+// 热字段全部用原子量：Bink 拷贝线程只写原子，不拿锁、不做 IO。
+static std::atomic<void*>     g_vidHandle{nullptr};   // 当前 BINK*
+static std::atomic<bool>      g_vidActive{false};
+static std::atomic<unsigned>  g_vidFrame{0};
+static std::atomic<long long> g_vidOpenTick{0};
+static std::atomic<long long> g_vidFirstTick{0};
+static std::atomic<long long> g_vidLastTick{0};
+static std::atomic<unsigned>  g_vidCopies{0};
+
+// BINK 指针只在游戏线程/渲染线程里有效；读 FrameNum 用 SEH 兜底，指针失效也不许崩。
+static bool ReadBinkFrame(void* bink, unsigned* out)
+{
+    __try
+    {
+        *out = *(const unsigned*)((const char*)bink + 0x0C);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static bool ReadFileBytesW(const std::wstring& path, std::string& out)
+{
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD sz = GetFileSize(h, nullptr);
+    if (sz == INVALID_FILE_SIZE || sz == 0 || sz > 8u * 1024 * 1024)
+    { CloseHandle(h); return false; }
+    out.resize(sz);
+    DWORD rd = 0;
+    BOOL ok = ReadFile(h, &out[0], sz, &rd, nullptr);
+    CloseHandle(h);
+    if (!ok || rd == 0) return false;
+    out.resize(rd);
+    return true;
+}
+
+// UTF-8（可带 BOM）优先，失败按系统 ANSI 解。SRT 都是 UTF-8。
+static std::wstring BytesToWide(const std::string& b)
+{
+    const char* p = b.data();
+    int n = (int)b.size();
+    if (n >= 3 && (unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB &&
+        (unsigned char)p[2] == 0xBF) { p += 3; n -= 3; }
+    if (n <= 0) return std::wstring();
+    UINT cp = CP_UTF8;
+    int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, n, nullptr, 0);
+    if (wn <= 0)
+    {
+        cp = CP_ACP;
+        wn = MultiByteToWideChar(CP_ACP, 0, p, n, nullptr, 0);
+        if (wn <= 0) return std::wstring();
+    }
+    std::wstring w;
+    w.resize(wn);
+    MultiByteToWideChar(cp, 0, p, n, &w[0], wn);
+    return w;
+}
+
+// "00:01:02,500" -> 62.5 秒；失败返回 -1
+static double ParseSrtTime(const std::wstring& s, size_t& pos)
+{
+    // 允许前后空白
+    while (pos < s.size() && (s[pos] == L' ' || s[pos] == L'\t')) ++pos;
+    int hh = 0, mm = 0, ss = 0, ms = 0;
+    if (swscanf_s(s.c_str() + pos, L"%d:%d:%d,%d", &hh, &mm, &ss, &ms) != 4)
+    {
+        if (swscanf_s(s.c_str() + pos, L"%d:%d:%d.%d", &hh, &mm, &ss, &ms) != 4)
+            return -1.0;
+    }
+    // 找到时间串结尾
+    while (pos < s.size())
+    {
+        wchar_t c = s[pos];
+        if ((c >= L'0' && c <= L'9') || c == L':' || c == L',' || c == L'.') ++pos;
+        else break;
+    }
+    return hh * 3600.0 + mm * 60.0 + ss + ms / 1000.0;
+}
+
+static bool ParseSrt(const std::wstring& text, std::vector<VidCue>& cues)
+{
+    cues.clear();
+    size_t pos = 0;
+    std::vector<std::wstring> lines;
+    while (pos <= text.size())
+    {
+        size_t e = text.find(L'\n', pos);
+        std::wstring ln = text.substr(pos, e == std::wstring::npos ? std::wstring::npos : e - pos);
+        if (!ln.empty() && ln.back() == L'\r') ln.pop_back();
+        lines.push_back(ln);
+        if (e == std::wstring::npos) break;
+        pos = e + 1;
+    }
+    for (size_t i = 0; i < lines.size();)
+    {
+        // 跳过空行/序号行，找时间轴行
+        std::wstring t = TrimW(lines[i]);
+        size_t arrow = t.find(L"-->");
+        if (arrow == std::wstring::npos)
+        {
+            // 序号行之后再找一行；普通正文行跳过
+            ++i;
+            continue;
+        }
+        size_t p = 0;
+        double a = ParseSrtTime(t, p);
+        size_t p2 = arrow + 3;
+        double b = ParseSrtTime(t, p2);
+        if (a < 0 || b < 0 || b < a) { ++i; continue; }
+        ++i;
+        std::wstring body;
+        while (i < lines.size())
+        {
+            std::wstring ln = lines[i];
+            std::wstring tr = TrimW(ln);
+            if (tr.empty()) break;                  // 空行 = 本条结束
+            if (tr.find(L"-->") != std::wstring::npos) break;   // 下一条（缺空行）
+            if (!body.empty()) body += L'\n';
+            body += ln;                             // 保留行内原样（含全角空格）
+            ++i;
+        }
+        body = TrimW(body);
+        if (!body.empty()) cues.push_back({ a, b, body });
+        // 跳过本条后的空行
+        while (i < lines.size() && TrimW(lines[i]).empty()) ++i;
+    }
+    // 按开始时间排序（SRT 正常有序；容错）
+    std::sort(cues.begin(), cues.end(),
+              [](const VidCue& x, const VidCue& y) { return x.a < y.a; });
+    return !cues.empty();
+}
+
+static std::wstring VideoBaseName(const char* name)
+{
+    if (!name || !*name) return std::wstring();
+    char a[MAX_PATH * 2] = {0};
+    lstrcpynA(a, name, sizeof(a));
+    char* base = a;
+    for (char* p = a; *p; ++p)
+        if (*p == '\\' || *p == '/') base = p + 1;
+    char* dot = strrchr(base, '.');
+    if (dot && !_stricmp(dot, ".bik")) *dot = 0;
+    wchar_t w[512] = {0};
+    MultiByteToWideChar(CP_ACP, 0, base, -1, w, 512);
+    return w;
+}
+
+// .bik 头：0x1C 分子 / 0x20 分母。name 可能是相对 system 的路径，逐个候选找文件。
+static double BikFps(const char* name)
+{
+    if (!name || !*name) return 0.0;
+    wchar_t wname[MAX_PATH * 2] = {0};
+    MultiByteToWideChar(CP_ACP, 0, name, -1, wname, MAX_PATH * 2);
+    std::wstring self = SelfDir();
+    const std::wstring cand[5] = {
+        wname,
+        self + L"\\" + wname,
+        self + L"\\..\\" + wname,
+        self + L"\\..\\..\\" + wname,
+        self + L"\\..\\Videos\\" + VideoBaseName(name) + L".bik",
+    };
+    for (auto& p : cand)
+    {
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        unsigned char hdr[0x24] = {0};
+        DWORD rd = 0;
+        BOOL ok = ReadFile(h, hdr, sizeof(hdr), &rd, nullptr);
+        CloseHandle(h);
+        if (!ok || rd < 0x24) continue;
+        if (!(hdr[0] == 'B' && hdr[1] == 'I' && hdr[2] == 'K')) continue;
+        unsigned n = *(unsigned*)(hdr + 0x1C);
+        unsigned d = *(unsigned*)(hdr + 0x20);
+        if (d == 0) continue;
+        double fps = (double)n / (double)d;
+        if (fps >= 1.0 && fps <= 240.0) return fps;
+    }
+    return 0.0;
+}
+
+static void OnVideoOpened(const char* name, void* bink)
+{
+    if (!bink) return;
+    std::wstring base = VideoBaseName(name);
+    double fps = BikFps(name);
+
+    std::vector<VidCue> cues;
+    std::wstring path = g_cfg.dir + L"\\VideoSubs\\" + base + L".srt";
+    std::string raw;
+    if (!ReadFileBytesW(path, raw))
+    {
+        // 兼容：SRT 直接放在 asi 目录下的 VideoSubs
+        std::wstring alt = SelfDir() + L"\\VideoSubs\\" + base + L".srt";
+        if (_wcsicmp(alt.c_str(), path.c_str()) != 0) ReadFileBytesW(alt, raw);
+    }
+    bool ok = false;
+    if (!raw.empty())
+    {
+        std::wstring text = BytesToWide(raw);
+        ok = ParseSrt(text, cues);
+    }
+
+    long long now = (long long)GetTickCount64();
+    AcquireSRWLockExclusive(&g_vidLock);
+    g_vid.cues.swap(cues);
+    g_vid.fps = fps;
+    g_vid.base = base;
+    size_t n = g_vid.cues.size();
+    ReleaseSRWLockExclusive(&g_vidLock);
+
+    g_vidFrame.store(0);
+    g_vidOpenTick.store(now);
+    g_vidFirstTick.store(0);
+    g_vidLastTick.store(0);
+    g_vidCopies.store(0);
+    g_vidActive.store(true);
+    g_vidHandle.store(bink);
+
+    unsigned totalFrames = 0;
+    __try { totalFrames = *(const unsigned*)((const char*)bink + 0x08); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { }
+    Log("[VID] open '%s' base='%ls' fps=%.3f frames=%u cues=%d%s\n",
+        name ? name : "", base.c_str(), fps, totalFrames, (int)n, ok ? "" : " (no srt)");
+}
+
+static void OnVideoFrame(void* bink)
+{
+    if (!bink) return;
+    unsigned f = 0;
+    if (!ReadBinkFrame(bink, &f) || f > 2000000u) return;   // 野值直接丢
+    if (bink != g_vidHandle.load(std::memory_order_relaxed)) return;
+    long long now = (long long)GetTickCount64();
+    g_vidFrame.store(f, std::memory_order_relaxed);
+    g_vidLastTick.store(now, std::memory_order_relaxed);
+    if (g_vidFirstTick.load(std::memory_order_relaxed) == 0)
+        g_vidFirstTick.store(now, std::memory_order_relaxed);
+    g_vidCopies.fetch_add(1, std::memory_order_relaxed);
+    g_vidActive.store(true, std::memory_order_relaxed);      // 暂停后恢复也能接管
+}
+
+static void OnVideoClosed(void* bink)
+{
+    if (!bink || bink != g_vidHandle.load()) return;
+    g_vidActive.store(false);
+    g_vidHandle.store(nullptr);
+    std::wstring base;
+    AcquireSRWLockExclusive(&g_vidLock);
+    base.swap(g_vid.base);
+    std::vector<VidCue>().swap(g_vid.cues);
+    ReleaseSRWLockExclusive(&g_vidLock);
+    Log("[VID] close base='%ls' frame=%u copies=%u\n", base.c_str(),
+        g_vidFrame.load(), g_vidCopies.load());
+}
+
+// 本帧是否在放视频；在放则把当前应显示的字幕文本写到 outText（可能为空）。
+static bool UpdateVideoSubtitle(long long now, std::wstring* outText)
+{
+    outText->clear();
+    void* h = g_vidHandle.load(std::memory_order_relaxed);
+    long long last = g_vidLastTick.load(std::memory_order_relaxed);
+    // 1.5 秒无新帧视为视频已停；帧一恢复会自动重新接管。
+    bool active = g_vidActive.load(std::memory_order_relaxed) && h &&
+                  (last == 0 || now - last <= 1500);
+    static bool prevActive = false;
+    if (!active)
+    {
+        if (prevActive && h)
+            Log("[VID] stall: no frames for 1500ms (frame=%u copies=%u)\n",
+                g_vidFrame.load(std::memory_order_relaxed),
+                g_vidCopies.load(std::memory_order_relaxed));
+        prevActive = false;
+        return false;
+    }
+    prevActive = true;
+
+    unsigned frame = g_vidFrame.load(std::memory_order_relaxed);
+    unsigned copies = g_vidCopies.load(std::memory_order_relaxed);
+    bool hasHit = false;
+    double t = 0.0;
+    size_t ncues = 0;
+
+    AcquireSRWLockShared(&g_vidLock);
+    double fps = g_vid.fps;
+    if (fps > 0.1)
+        // Bink 帧号 1 起（BinkNextFrame 在 =Frames 时回 1）
+        t = (frame > 0 ? (double)(frame - 1) : 0.0) / fps;
+    else
+    {
+        long long t0 = g_vidFirstTick.load(std::memory_order_relaxed);
+        if (!t0) t0 = g_vidOpenTick.load(std::memory_order_relaxed);
+        t = (double)(now - t0) / 1000.0;
+    }
+    const VidCue* hit = nullptr;
+    for (const auto& c : g_vid.cues)
+    {
+        if (t >= c.a && t < c.b)   // 时长完全由 SRT 时间轴控制
+        {
+            // 重叠时取最晚开始的那条（后期对白覆盖电视/广播声）
+            if (!hit || c.a >= hit->a) hit = &c;
+        }
+    }
+    if (hit) { *outText = hit->text; hasHit = true; }
+    ncues = g_vid.cues.size();
+    ReleaseSRWLockShared(&g_vidLock);
+
+    // 进度日志：约每 20 秒一条，用于判断视频是否还在走帧
+    static unsigned lastBucket = 0;
+    unsigned bucket = copies / 600;
+    if (copies > 0 && bucket != lastBucket)
+    {
+        lastBucket = bucket;
+        Log("[VID] copy=%u frame=%u t=%.2f cue=%s cues=%d\n",
+            copies, frame, t, hasHit ? "yes" : "-", (int)ncues);
+    }
+    return active;
+}
+
+// ---------- binkw32 IAT 钩 ----------
+typedef void* (__stdcall *PFN_BinkOpen)(const char*, unsigned);
+typedef int   (__stdcall *PFN_BinkCopyToBuffer)(void*, void*, unsigned, unsigned, unsigned, unsigned, unsigned);
+typedef int   (__stdcall *PFN_BinkCopyToBufferRect)(void*, void*, unsigned, unsigned, unsigned, unsigned,
+                                                    unsigned, unsigned, unsigned, unsigned, unsigned);
+typedef void  (__stdcall *PFN_BinkClose)(void*);
+static PFN_BinkOpen            g_origBinkOpen = nullptr;
+static PFN_BinkCopyToBuffer    g_origBinkCopy = nullptr;
+static PFN_BinkCopyToBufferRect g_origBinkCopyRect = nullptr;
+static PFN_BinkClose           g_origBinkClose = nullptr;
+static HMODULE                 g_binkMod = nullptr;
+static volatile LONG           g_binkBusy = 0;
+
+static void* __stdcall HookBinkOpen(const char* name, unsigned flags)
+{
+    void* b = g_origBinkOpen ? g_origBinkOpen(name, flags) : nullptr;
+    __try { OnVideoOpened(name, b); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { Log("[VID] SEH in open\n"); }
+    return b;
+}
+// 拷贝返回值：0 = 成功；非 0 = 表面忙，调用方会重试。连续非 0 说明视频卡住。
+static void LogCopyResult(int r)
+{
+    if (r == 0) return;
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) <= 12) Log("[VID] copy ret=%d (surface busy)\n", r);
+}
+static int __stdcall HookBinkCopyToBuffer(void* bink, void* dst, unsigned pitch, unsigned height,
+                                          unsigned x, unsigned y, unsigned flags)
+{
+    __try { OnVideoFrame(bink); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { }
+    int r = g_origBinkCopy ? g_origBinkCopy(bink, dst, pitch, height, x, y, flags) : 0;
+    __try { LogCopyResult(r); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { }
+    return r;
+}
+static int __stdcall HookBinkCopyToBufferRect(void* bink, void* dst, unsigned pitch, unsigned x,
+                                              unsigned y, unsigned sx, unsigned sy, unsigned sw,
+                                              unsigned sh, unsigned flags, unsigned extra)
+{
+    __try { OnVideoFrame(bink); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { }
+    int r = g_origBinkCopyRect ? g_origBinkCopyRect(bink, dst, pitch, x, y, sx, sy, sw, sh, flags, extra) : 0;
+    __try { LogCopyResult(r); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { }
+    return r;
+}
+static void __stdcall HookBinkClose(void* bink)
+{
+    __try { OnVideoClosed(bink); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { }
+    if (g_origBinkClose) g_origBinkClose(bink);
+}
+
+static void EnsureBinkHooks()
+{
+    if (!g_cfg.videoEnabled) return;
+    // 两个线程都会打补丁：必须互斥，否则可能把 Hook 当原函数 → 无限递归。
+    if (InterlockedCompareExchange(&g_binkBusy, 1, 0) != 0) return;
+    HMODULE m = GetModuleHandleW(L"D3DDrv.dll");
+    if (!m || m == g_binkMod) { InterlockedExchange(&g_binkBusy, 0); return; }
+    g_binkMod = m;
+    g_origBinkOpen     = PatchIatSlot<PFN_BinkOpen>(m, "_BinkOpen@8", (void*)HookBinkOpen, "binkw32.dll");
+    g_origBinkCopy     = PatchIatSlot<PFN_BinkCopyToBuffer>(m, "_BinkCopyToBuffer@28", (void*)HookBinkCopyToBuffer, "binkw32.dll");
+    g_origBinkCopyRect = PatchIatSlot<PFN_BinkCopyToBufferRect>(m, "_BinkCopyToBufferRect@44", (void*)HookBinkCopyToBufferRect, "binkw32.dll");
+    g_origBinkClose    = PatchIatSlot<PFN_BinkClose>(m, "_BinkClose@4", (void*)HookBinkClose, "binkw32.dll");
+    InterlockedExchange(&g_binkBusy, 0);
+    Log("[VID] bink IAT patched open=%p copy=%p rect=%p close=%p\n",
+        (void*)g_origBinkOpen, (void*)g_origBinkCopy,
+        (void*)g_origBinkCopyRect, (void*)g_origBinkClose);
+}
+
+// ---------- Present hook ----------
 typedef void(__thiscall* PFN_Present)(void* self, void* viewport);
 static PFN_Present g_origPresent = nullptr;
 static void* g_presentAddr = nullptr;
 static volatile LONG g_sehCount = 0;    // 本进程内被 SEH 拦下的异常次数
 
-// 最小化丢弃：**只清指针，不碰 std::wstring，也不 Release**。
-//   - 设备可能已销毁：对已释放设备调 Release 本身就会 GPF；
-//   - SEH 兜底路径不能碰 C++ 对象：异常可能正发生在 g_texText 内部。
-// 泄漏的只是一张纹理（每次设备重建最多一张），换稳定性。
+// 只清指针，不碰 std::wstring、不 Release：设备可能已销毁，动它就是二次崩溃。
+// 泄漏最多一张纹理，换稳定性。
+static void DropSlotPtrOnly(TexSlot& s)
+{
+    s.tex = nullptr;
+    s.texW = s.texH = s.texUW = s.texUH = 0;
+    s.px = 0;
+    s.scrW = 0;
+}
+
 static void DropTexturePtrOnly()
 {
-    g_tex = nullptr;
-    g_texW = g_texH = g_texUW = g_texUH = 0;
-    g_texPx = 0;
-    g_texScrW = 0;
+    DropSlotPtrOnly(g_slotMain);
+    DropSlotPtrOnly(g_slotBark);
+    DropSlotPtrOnly(g_slotVideo);
 }
 
 static void InvalidateTexture(const char* why)
 {
     DropTexturePtrOnly();
-    g_texText.clear();
+    g_slotMain.text.clear();
+    g_slotBark.text.clear();
+    g_slotVideo.text.clear();
     Log("[DEV] texture dropped (%s)\n", why ? why : "");
 }
 
@@ -2306,8 +2774,7 @@ static bool DeviceUsable(void* dev)
 static void PickScreenSize(void* self, void* dev, int* pw, int* ph)
 {
     int w = 0, h = 0;
-    // Mok 的 .mok 用 this+0x46B0 / +0x46B4 当屏幕宽高（与 Present 同源结构）
-    // Steam 的 D3DDrv.dll 与 POL 的 md5 相同，偏移可确定复用；仍加合法性钳制
+    // 屏幕宽高：render device +0x46B0/+0x46B4（Steam 与 POL 的 D3DDrv 一致），非法时退回后台缓冲。
     if (self)
     {
         w = (int)*(uint32_t*)((char*)self + 0x46B0);
@@ -2331,6 +2798,12 @@ static void PickScreenSize(void* self, void* dev, int* pw, int* ph)
 static void RenderFrame(void* self)
 {
     long long now = (long long)GetTickCount64();
+    // 视频期间每帧检查一次消息队列（不派发）：让 Windows 的「未响应」判定复位。
+    if (g_vidActive.load())
+    {
+        MSG qm;
+        PeekMessageW(&qm, nullptr, 0, 0, PM_NOREMOVE);
+    }
     static long long lastBeat = 0;
     if (now - lastBeat > 2000)
     {
@@ -2348,24 +2821,28 @@ static void RenderFrame(void* self)
     EnsureCrashHandler();       // 崩溃抓取（正常帧里加载 dbghelp）
     EnsureEchelonProbes();
     EnsureSndHook();
+    EnsureBinkHooks();          // 过场视频：binkw32 IAT 钩（D3DDrv 加载后就位）
     EnsureIatHooks();           // debug 开启时：给 SND/Core 的 IAT 打 LS0 读追踪
     DrainNodeEvents();          // 采样节点事件（SND 线程产物）→ 主线程投喂
     PumpPending(now);           // 挂起的下一条：当前到点/够时长就换上
+    PumpBark(now);              // 呼喝通道的挂起项
     DumpTick();                 // dump 挂起行：LS0 读到了/超时就落盘
 
-    if (g_text.empty()) return;
-    // v1.5.0：音频段还在读就一直延长显示时长（长句不再被“按字数估算”的上限截断）
-    if (g_durSegSeq == 0) g_durSegSeq = ClaimDurationSeg(g_start_ms);
-    if (g_durSegSeq)
+    // 过场视频优先：视频期间屏蔽游戏内字幕，避免叠两条。
+    std::wstring vidText;
+    bool vidActive = UpdateVideoSubtitle(now, &vidText);
+
+    if (!vidActive)
     {
-        unsigned long long bytes = LsSegLenBySeq(g_durSegSeq);
-        if (bytes > 0)
+        if (!g_text.empty())
         {
-            long long want = (long long)(bytes / 8) + g_cfg.lingerMs;   // 8000 B/s
-            if (want > g_dur_ms && want <= SUB_DUR_MAX_MS) g_dur_ms = want;
+            if (now - g_start_ms >= g_dur_ms || now < g_start_ms) g_text.clear();
         }
+        if (!g_barkText.empty() && g_barkStart > 0 && now - g_barkStart >= g_barkDur)
+            g_barkText.clear();
     }
-    if (now - g_start_ms >= g_dur_ms || now < g_start_ms) { g_text.clear(); return; }
+
+    if (!vidActive && g_text.empty() && g_barkText.empty()) return;
 
     void* dev = self ? *(void**)((char*)self + 0x4684) : nullptr;
     if (!dev) return;
@@ -2379,7 +2856,55 @@ static void RenderFrame(void* self)
 
     int scrW = 0, scrH = 0;
     PickScreenSize(self, dev, &scrW, &scrH);
-    if (scrW > 0 && scrH > 0) DrawSubtitleGuarded(dev, scrW, scrH);
+    if (scrW <= 0 || scrH <= 0) return;
+
+    if (vidActive)
+    {
+        if (!vidText.empty())
+            DrawTextAt(dev, scrW, scrH, vidText, g_slotVideo, 440, nullptr, nullptr,
+                       g_cfg.videoSizePx, g_videoAlpha);
+        return;
+    }
+
+    bool mainBuilt = false, barkBuilt = false;
+    if (!g_text.empty())
+        mainBuilt = BuildTexture(dev, scrW, scrH, g_text, g_slotMain, g_cfg.sizePx, g_bgAlpha);
+    if (g_cfg.barkChannel && !g_barkText.empty())
+        barkBuilt = BuildTexture(dev, scrW, scrH, g_barkText, g_slotBark, g_cfg.barkSizePx,
+                                 g_barkAlpha);
+    if (!mainBuilt && !barkBuilt) return;
+
+    // 主字幕按 440/480 锚点；呼喝框贴在主字幕下方；没有主字幕时落在锚点位置。
+    int baseline = (int)((float)scrH * (440.0f / 480.0f));
+    int mainY = baseline - (mainBuilt ? g_slotMain.lastLineTop : 0);
+    int mainH = mainBuilt ? g_slotMain.texUH : 0;
+    int barkH = barkBuilt ? g_slotBark.texUH : 0;
+    int barkY = 0;
+    if (barkBuilt)
+    {
+        if (mainBuilt)
+        {
+            int gap = g_slotBark.px / 3 + 2;
+            barkY = mainY + mainH + gap;
+        }
+        else
+        {
+            barkY = baseline - g_slotBark.lastLineTop;
+        }
+    }
+
+    // 底部越界：整组上移，保持「主字幕在上、呼喝框在下」。
+    int overflow = (barkBuilt ? barkY + barkH : mainY + mainH) - (scrH - 2);
+    if (overflow > 0)
+    {
+        mainY -= overflow;
+        barkY -= overflow;
+        if (mainY < 0) mainY = 0;
+        if (barkY < 0) barkY = 0;
+    }
+
+    if (mainBuilt) DrawSlotGuarded(dev, scrW, scrH, g_slotMain, mainY, nullptr, nullptr);
+    if (barkBuilt) DrawSlotGuarded(dev, scrW, scrH, g_slotBark, barkY, nullptr, nullptr);
 }
 
 // 只有 POD 的薄包装：所有 C++ 对象都在 RenderFrame 里，这里只负责拦异常
@@ -2434,47 +2959,29 @@ static bool SafeReadDword(const void* p, uint32_t* out)
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
-// ---------- 【字幕 ID 正源 + 呼喝/剧情筛选】SND 声音请求：a2[0] = scene<<16|row ----------
-// 依据（工作要点 §40/§41/§56）：
-//   SND_fn_lSendSoundRequest 的第 2 参 a1 == 3 表示「立即播放」，
-//   第 3 参 a2 指向声音事件对象，其 [0] 就是 场景<<16|行号 = 字幕 ID。
-//   （Echelon 的 Speech/Talk 拿到的 USound* 首 dword 是 vtable，不是 ID —— 实测恒为 104E8790。）
-//
-// 【只抓呼喝，不抓剧情对白】——用户 2026-11-09 定：
-//   Speech（剧情对白）游戏左上角有固定显示框，再叠一层是重复显示；
-//   只给 NPC 呼喝（Talk）出字幕。
-//   判据 = **scene 分组本身**（不用「最近一次 Echelon 调用」——Talk/Speech 紧密交错时
-//   时序判据会被剧情覆盖，误杀呼喝；日志实证：scene 0x71/0x72=剧情、0x54/0x56/0x60=呼喝）。
-//   分组来源：工作要点 §7d —— 呼喝 0x54/0x56/0x5C/0x5D/0x60/0x61..0x67/0x7E..0x81，
-//   剧情 0x3C..0x43/0x47..0x51/0x70..0x8x。
+// ---------- SND 声音请求钩子 ----------
+// a1==3（立即播放）时，a2[0] = scene<<16|row，是组头事件的 ID。
+// 是否显示由 scene 分组 + YAML 的 talk/speech 开关决定。
 typedef int (__cdecl* PFN_SendSoundRequest)(void*, void*, void*, void*, void*, void*);
 static PFN_SendSoundRequest g_origSendReq = nullptr;
 static bool g_traceOnlyTalk = false;   // true 时只打日志不投喂（诊断用）
 
-// 【实测时长探针，v10.4】lSendSoundRequest 的返回值就是 SND 请求句柄
-// （反汇编 0xD511：命中时 eax=递增的 [0x100635ec]）。拿到句柄后调
-// fGetLengthSoundRequest(handle) 即得该声音的**真实秒数**（0xDC80：node[+1c] 经
-// 0x7970 换算 ×1/65536）。它与 MAPS.LM0 目录里的 ima_bytes/8000 同源，
-// 是把「组头事件(无行号)」还原成「具体是哪一句」的唯一可用信号。
+// lSendSoundRequest 返回 SND 请求句柄；fGetLengthSoundRequest 给出真实秒数。
 typedef float (__cdecl* PFN_GetLen)(int);
 static PFN_GetLen g_pfnGetLen = nullptr;
 // fGetLengthSoundEvent 接收「声音事件对象」（不是请求句柄）；a2 可能就是它。
 typedef float (__cdecl* PFN_GetLenEvt)(void*);
 static PFN_GetLenEvt g_pfnGetLenEvt = nullptr;
 
-// 【真实行号探针 v10.6】——前两条路（payhead / 时长）实机已判死，改走这条：
-//   SND_fn_hGetLastSoundEventOfSoundObjectType(type)
-//     → 表 [0x100635FC] + type*0x54 + 0x40 = 该声音对象类型**最后一次播放的事件句柄**
-//   SND_fn_ulGetEditorIdFromSoundEventHandle(handle) = *(uint32_t*)handle = **editorId**
-// 组头事件（row=0/1/2）只是"某个声音组被触发"，真正抽中的子事件才是字幕行。
-// 若能拿到它的 editorId（scene<<16|row，row>=3 才在表里），就是**精确行号**。
+// 真实行号探针：LastSoundEvent(type) → EditorId(handle) = scene<<16|row。
+// 组头事件本身没有行号，它指向的子事件才有。
 typedef void*    (__cdecl* PFN_GetLastEvt)(int);
 typedef uint32_t (__cdecl* PFN_EdId)(void*);
 static PFN_GetLastEvt g_pfnGetLastEvt = nullptr;
 static PFN_EdId       g_pfnEdId      = nullptr;
 static uintptr_t      g_sndBase      = 0;   // SNDDSound3DDLL_VBR.dll 实际装载基址
 
-// SEH 薄包装（薄函数避免 __try 与 C++ 展开冲突）
+// SEH 薄包装：传错对象可能越界解引用，异常一律当「查不到」。
 static void* SafeGetLastEvt(int type)
 {
     __try { return g_pfnGetLastEvt ? g_pfnGetLastEvt(type) : nullptr; }
@@ -2486,8 +2993,7 @@ static uint32_t SafeEdId(void* h)
     __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 
-// 枚举所有声音对象类型，找 editorId 落在本 scene 且表里有文本的那一个。
-// 返回 0 = 没找到。*pcount 回传类型数量（诊断用）。
+// 枚举声音对象类型，找 editorId 落在本 scene 且表里有文本的那个；0 = 没找到。
 static uint32_t FindPlayedEventId(uint32_t scene, uint32_t* pcount)
 {
     if (pcount) *pcount = 0;
@@ -2511,8 +3017,7 @@ static uint32_t FindPlayedEventId(uint32_t scene, uint32_t* pcount)
     return 0;
 }
 
-// SEH 薄包装：这两个导出都是「只读、失败返回 -1.0」，但传错对象仍可能越界解引用。
-// 所以一律走 __try，异常直接当「查不到」。（薄函数，避免 __try 与 C++ 展开冲突）
+// SEH 薄包装：失败/异常都返回 -1.0。
 static float SafeGetLen(int handle)
 {
     __try { return g_pfnGetLen ? g_pfnGetLen(handle) : -1.0f; }
@@ -2524,24 +3029,20 @@ static float SafeGetLenEvt(void* obj)
     __except (EXCEPTION_EXECUTE_HANDLER) { return -1.0f; }
 }
 
-// ===== 字幕时长：音频时长 + 滞留（v11.3）=====
-// 韩版的做法（EMainHUD.DrawSubTitle + Echelon SubTitleBegin）：
-//   native 每帧从 SND tracking 拿到**当前采样**的 id 与 time（time = 该采样长度，秒），
-//   SubTitleBegin 把它写进 SubTitleTotalTime；字幕按这个时长轮播/结束，采样结束即清。
-//   即：**字幕时长 = 音频时长**，不是按字数猜。
-// Steam 版没有 tracking 导出，所以这里按优先级取时长：
-//   ① `fGetLengthSoundRequest(本次 SND 请求句柄)` —— 最准（实测组头常为 0，具体句可能有效）
-//   ② `subtitle_bytes.h` 的 IMA 字节数 ÷ 8000 —— 539 条呼喝句，准确
-//   ③ 按字数估算（SubDurMs）
-// 最后统一加 `linger`（音频结束后无新字幕时继续停留，默认 1000ms）。
+// ---------- 字幕时长 ----------
+// 只返回音频本身的时长（不含 linger）。优先级：
+//   ① SND 请求句柄的真实时长 ② 实测音频表（subtitle_dur.h）③ IMA 字节数÷8000；
+// 都拿不到返回 0，由 Apply 按字数估算。linger 由各通道在 Apply 时各加一次。
 static long long AudioDurMs(uint32_t ev, int handle)
 {
-    // v11.8：句柄合法性——实测句柄是 3 位数（90/136/591…），上界给足但仍拒绝野值
+    // 句柄合法性：实测是 3 位数，上界给足但仍拒绝野值
     if (g_pfnGetLen && handle >= 0 && handle < (1 << 20))
     {
         float sec = SafeGetLen(handle);
         if (sec > 0.05f && sec < 60.0f) return (long long)(sec * 1000.0f + 0.5f);
     }
+    uint16_t tab = SubDurLookup(ev);
+    if (tab) return tab;
     uint32_t bytes = BytesForId(ev);
     if (bytes > 0) return (long long)((double)bytes * 1000.0 / 8000.0 + 0.5);
     return 0;
@@ -2554,18 +3055,16 @@ static long long ClampDurMs(long long ms)
     return ms;
 }
 
+// 音频时长（不含 linger）：0 = 未知，由 Apply 估算。
 static long long FinalDurMs(uint32_t ev, const std::wstring& text, int handle)
 {
+    (void)text;
     long long d = AudioDurMs(ev, handle);
-    if (d <= 0) d = SubDurMs(text, 0);
-    d += g_cfg.lingerMs;
-    return ClampDurMs(d);
+    return d > 0 ? ClampDurMs(d) : 0;
 }
 
-// 【payhead 探针，v10.5】§41 定案：a2[+8] 指向 16 字节「事件头」——
-//   u16 行号 / u16 场景 / u32 标志 / u32 音量 / u32 高位时间
-// ⚠ **v10.5 实机已判定：payrow 对同一 id 恒定**（0x56→188、0x60→150、0x09→61，
-//   10 次调用一次没变）→ 它只是**组基准行**，不是"这一句"的行号。此路不通。
+// payhead：a2[+8] 的 16 字节事件头（行号/场景/标志/音量/时间）。
+// 实测 row 对同一 id 恒定，只是组基准行，不能当“这一句”的行号。
 static bool ReadPayhead(void* a2, uint32_t* prow, uint32_t* pscene, uint32_t* pflags)
 {
     uint32_t pay = 0;
@@ -2579,40 +3078,10 @@ static bool ReadPayhead(void* a2, uint32_t* prow, uint32_t* pscene, uint32_t* pf
     return true;
 }
 
-// ===================== 采样节点钩子（v10.7，2026-11-09）=====================
-// 【韩版怎么做的 —— 反汇编实证，见 工作记录 §九十二】
-//   韩版 SNDDSound3DDLL_VBR.dll 导出 7 个 *TrackingSample*；Echelon.dll 只导入 2 个：
-//     SND_fn_lGetCurrentTrackingSampleID  = [0x1005122C]
-//     SND_fn_fGetCurrentTrackingSampleTime = [0x100613C0]
-//   **这两个全局只在 vEnterTrackingSample(0xF3E0) 里被写**（0xF3E8/0xF3ED）。
-//   vEnterTrackingSample 在整个 KOR SND 里只有 **1 处调用**：0x6DE0。
-//   那一段（0x6DB0 函数）做的正是「选中一个子采样、开始播」：
-//       0x6DB4  cmp [esi+4],1          ; 节点类型 == 1 (SOUND 采样)
-//       0x6DCF  mov eax,[esi]          ; ★ 节点[0] = 该采样的 editorId = scene<<16|row
-//       0x6DD6  fmul  [0x10047228]     ; ×1/65536 → 秒
-//       0x6DE0  call vEnterTrackingSample(id, seconds)
-//   ⇒ 韩版字幕 ID 的**真正来源是「被抽中的那个采样节点」的 [0]，不是 lSendSoundRequest
-//     的 a2[0]**（那是组头事件对象，row 恒为 0/1/2，所以我们一直反查不到行号）。
-//
-// 【Steam 版有没有同一处？——有，而且指令级同构】
-//   Steam SND 没有 *TrackingSample* 导出，但 **0x6D50** 是同一个函数的 Steam 编译：
-//       0x6D50  mov ecx,[esp+8]        ; a2 = 采样长度（-1 表示失败）
-//       0x6D54  mov eax,[esp+4]        ; a1 = 目标节点
-//       0x6D58  cmp ecx,-1 / je 0x6D80 ; 失败分支：写 type=1 后返回 -1
-//       0x6D61  mov [eax+0x14], ecx    ; 长度
-//       0x6D68  mov [eax+4], 1         ; 类型 = 1  ← 与韩版 0x6DB4 的判据同一个字段
-//       0x6D6F  mov [eax+0x18], ecx    ; 源节点
-//       0x6D74  mov [eax], 0           ; ▼ 韩版在此处存 editorId；Steam 清零
-//   a3 = 源采样节点（即韩版 0x6DD1 的 esi），**src[0] 就是 editorId**。
-//   调用点两处，与韩版一一对应：
-//     0x7263（对应韩版 0x7303，组头抽具体子采样）
-//     0x765B（对应韩版 0x76FB，push 1 = 直接指定）
-//   ⇒ 挂 0x6D50，拿 a3[0]，就是**这一句**的字幕 ID（scene<<16|row，row>=3）。
-//
-// 这是与韩版**完全等价**的正源：既不靠时长反查、也不靠轮转兜底。
-// 安全的兜底：a3 为 0、或 node 头部不是 0x104Exxxx 的 vtable、或 scene 不在
-// 呼喝组 → 一律原样放行（不投喂），行为与现在一致。
-// 原函数有返回值（成功 = dst，失败 = -1），且**调用点忽略 eax**；仍按原样返回，避免任何语义偏差。
+// ---------- 采样节点钩子 ----------
+// Steam SND 的 0x6D50（韩版 vEnterTrackingSample 的同一函数）在选中的采样节点
+// +0 写入 editorId = scene<<16|row。钩住它、读第三参 a3[0]，就是这一句的精确 ID。
+// a3 为空 / 不是采样节点 / scene 不符时原样放行，行为与未挂钩一致。
 typedef void* (__cdecl* PFN_NodeStart)(void* dst, int len, void* src, int flag);
 static PFN_NodeStart g_origNodeStart = nullptr;
 static uintptr_t     g_sndBase2      = 0;
@@ -2620,12 +3089,9 @@ static uintptr_t     g_sndBase2      = 0;
 static bool IsBarkScene(uint32_t scene);   // 定义在下方
 static bool IsPlaceholderText(const std::wstring& t);   // 定义在下方
 
-// ---------- 字幕来源分类：Talk(native 1408) / Speech(native 1407)（v11.2）----------
-// 为什么能可靠分类：Echelon 的 Speech/Talk 会**同步**发起 SND 播放请求
-// （日志实测：`[Speech]` 下一行就是 `[SNDreq] a2[0]=…`；`[Talk]` 同理）。
-// 所以在 HookSpeech/HookTalk 里记下「当前调用类型 + 时刻」，SNDreq / NodeStart
-// 读到的就是**这次调用内部**的类型，不是事后猜"最近一次是谁"（v8/v9 的时序误判就是这个）。
-// 只有在窗口外（音频异步启动）才退回 scene 分组：呼喝组→talk，其余→speech。
+// ---------- 来源分类：Talk / Speech ----------
+// Speech/Talk 会同步发起 SND 请求：钩子记下「当前类型 + 时刻」，
+// SNDreq/NodeStart 在 3 秒窗口内直接采用；窗口外按 scene 分组推断。
 enum SubKind { KIND_UNKNOWN = 0, KIND_SPEECH = 1, KIND_TALK = 2 };
 static std::atomic<int>   g_lastKind{KIND_UNKNOWN};
 static std::atomic<DWORD> g_lastKindTick{0};
@@ -2657,8 +3123,7 @@ static const char* KindTag(int kind)
     return kind == KIND_SPEECH ? "speech" : (kind == KIND_TALK ? "talk" : "unknown");
 }
 
-// v11.6 两条来源去重：节点（NodeStart）刚给出真句后的一小段时间内，
-//   SNDreq 那条 a2[0] 不再投喂/写 dump —— 它可能是同一个 Talk 的镜像 ID（见 §一百零五）。
+// 去重：NodeStart 刚给出真句后的 600ms 内，SNDreq 的 a2[0] 不再投喂（可能是镜像 ID）。
 #define SUB_NODE_DEDUP_MS 600
 static std::atomic<uint32_t> g_lastNodeScene{0xFFFFFFFFu};
 static std::atomic<DWORD>    g_lastNodeTick{0};
@@ -2670,13 +3135,8 @@ static std::atomic<DWORD>    g_lastNodeTick{0};
 // 83 F9 FF      cmp ecx,-1
 #define SND_NODESTART_SIG  0x8B,0x4C,0x24,0x08,0x8B,0x44,0x24,0x04,0x83,0xF9,0xFF
 
-// ⚠⚠ v10.7 实机 GPF 教训（2026-11-09）：这个钩子跑在 **SND 的实时采样启动路径**上，
-//   调用频率高（音乐/环境音/呼喝都会走），且**不保证在游戏主线程**。
-//   初版在钩子里直接调 `Log()`（fopen/fflush）和函数内静态 `unordered_map`，
-//   再往下还会经 PushText 写 `std::wstring g_text` —— 这些都与渲染线程并发碰
-//   CRT/堆/容器，**进游戏几帧内即 GPF**，日志恰好停在 `[NODE?]` 那一行。
-//   现在改成：**钩子只写 POD 环形队列**（无锁、无 IO、无 C++ 对象），
-//   查表/日志/投喂全部由 Present 线程在 DrainNodeEvents() 里做。
+// ⚠ 钩子跑在 SND 实时路径上、不保证在主线程：只写 POD 环形队列，
+//   查表/日志/投喂全部交给 Present 线程的 DrainNodeEvents（否则并发碰容器会 GPF）。
 #define NODEQ_SLOTS 64
 struct NodeEv { uint32_t id; int32_t len; int32_t kind; uint32_t f14, f2c, f38, f60; };
 static NodeEv        g_nodeQ[NODEQ_SLOTS];
@@ -2702,8 +3162,7 @@ static void* HookNodeStart(void* dst, int len, void* src, int flag)
         uint32_t f38 = *(const uint32_t*)((const char*)src + 0x38);
         uint32_t f60 = *(const uint32_t*)((const char*)src + 0x60);
 
-        // 采样节点可能晚于 Speech/Talk 调用启动：读一次「当前来源」，过期就置 0
-        // （主线程会在 DrainNodeEvents 里用 scene 分组兜底）。
+        // 采样节点可能晚于 Speech/Talk 调用：只取 3 秒窗口内的来源，过期置 0。
         DWORD tk = g_lastKindTick.load(std::memory_order_relaxed);
         int kind = KIND_UNKNOWN;
         if (tk && (DWORD)(GetTickCount() - tk) <= SUB_KIND_WINDOW_MS)
@@ -2743,9 +3202,7 @@ static void DrainNodeEvents()
         if (IsBarkScene(scene)) kind = KIND_TALK;          // 呼喝组一律 Talk
         else if (kind == KIND_UNKNOWN)
         {
-            // v1.4.0：没有 Speech/Talk 标记 —— 常见于 AI 直接播放的本地语音，
-            // 或 Talk/Speech 调用早于音频启动 3s 以上（如 4390915 黑手党报告）。
-            // 默认按 Talk 显示（本地语音本来就该有下方字幕）；显式 speech 的才隐藏。
+            // 无 Speech/Talk 标记（AI 直接播放的本地语音）：按 yaml 的 unknown_as_talk 处理。
             kind = g_cfg.unknownAsTalk ? KIND_TALK : KIND_SPEECH;
             static std::unordered_map<uint32_t, bool> unkLogged;
             if (!unkLogged.count(scene))
@@ -2766,8 +3223,7 @@ static void DrainNodeEvents()
                 ev, scene, row, len, type, (scene && scene < 0x100) ? "像 ID" : "不像 ID");
         }
 
-        // 读取探针 v2：前 20 个节点把源采样节点的关键字段打出来，
-        // 用于判断载荷偏移是 f14/f2c/f38/f60 里的哪一个（配合 readdump 的缓冲）。
+        // 读取探针：前 20 个节点打印关键字段，便于核对载荷偏移。
         static int nNodeF = 0;
         if (nNodeF < 20)
         {
@@ -2779,8 +3235,7 @@ static void DrainNodeEvents()
         if (scene == 0 || scene >= 0x100) continue;
         g_lastNodeId.store(ev, std::memory_order_relaxed);
         g_lastNodeIdTick.store(GetTickCount(), std::memory_order_relaxed);
-        // v11.6：组头（row 0/1/2）只存在于**呼喝组**；剧情关的行 0/1/2 是真实台词
-        //        （训练关 0_0_2 的开场三句就是这样），不能一律丢掉。
+        // row 0/1/2 只在呼喝组是组头；剧情关的行 0/1/2 是真台词，不能丢。
         if (row < 3 && IsBarkScene(scene)) continue;
         auto fit = g_subs.find(ev);
         if (fit == g_subs.end())
@@ -2817,12 +3272,11 @@ static void DrainNodeEvents()
         }
         else
         {
-            // ⚠ 采样节点钩子的 len（Steam 版实测）是数据/银行值，不是秒数（如 268722496），
-            //   不能用来算时长。改用 subtitle_bytes.h 的 IMA 字节数；没有就按字数估算。
-            // 采样节点是**精确句**，必须能抢占刚由轮转兜底放上去的错句。
+            // 采样节点的 len 不是秒数：时长用 IMA 字节数或按字数估算。
+            // 精确句必须能抢占轮转兜底放上去的错句。
             long long dur = FinalDurMs(ev, fit->second, -1);
-            PushTextExact(ev, fit->second, dur, type, "node");
-            // v11.6：记下"这个 scene 刚由节点给出真句"，供 SNDreq 兜底去重
+            PushTextExact(ev, fit->second, dur, type, "node", IsBarkScene(scene));
+            // 记下“这个 scene 刚由节点给出真句”，供 SNDreq 去重
             g_lastNodeScene.store(scene, std::memory_order_relaxed);
             g_lastNodeTick.store(GetTickCount(), std::memory_order_relaxed);
         }
@@ -2838,15 +3292,7 @@ static void DrainNodeEvents()
     }
 }
 
-// 字幕是否可显示（v11.2：来源开关 + 表里有没有真正译文）
-//
-// 【来源开关】Talk / Speech 各一个（YAML），默认 talk=true / speech=false。
-//   来源由 Echelon 的 Speech/Talk 钩子在调用瞬间标记（见 g_lastKind），
-//   不靠"最近一次是谁"的事后时序猜测。呼喝组一律按 Talk。
-//
-// 【文本判据】`g_subs.count(id)` 且不是「（无译文）」占位：
-//   0x09/0x45/0x4A/0x46 等整组是占位（608 条），投喂它们只会显示「（无译文）」。
-//   IsBarkScene 现在只用于：① 呼喝组兜底分类；② 日志分类。
+// 是否显示：来源开关（talk/speech）+ 表里有没有真正的译文（占位符不显示）。
 static bool IsPlaceholderText(const std::wstring& t)
 {
     // 「（无译文）」= FF08 65E0 8BD1 6587 FF09
@@ -2889,7 +3335,7 @@ static int __cdecl HookSendSoundRequest(void* a0, void* a1, void* a2, void* a3, 
                 {
                     Log("[SNDreq] a2[0]=%08X id=%u scene=%02X row=%u type=%s <- BARK\n",
                         ev, ev, scene, row, type);
-                    // v11.6 去重：节点刚给过这个 scene 的真句 → a2[0] 不再投喂/写 dump
+                    // 去重：节点刚给过这个 scene 的真句 → a2[0] 不再投喂/写 dump
                     DWORD nodeTk = g_lastNodeTick.load(std::memory_order_relaxed);
                     bool nodeJustSpoke = g_lastNodeScene.load(std::memory_order_relaxed) == scene
                                          && nodeTk
@@ -2914,11 +3360,12 @@ static int __cdecl HookSendSoundRequest(void* a0, void* a1, void* a2, void* a3, 
                             long long dur = FinalDurMs(ev, g_subs[ev], ret);
                             static int nDur = 0;
                             if (nDur++ < 30)
-                                Log("[DUR] id=%u type=%s handle=%d sec=%.3f bytes=%u final=%lldms\n",
+                                Log("[DUR] id=%u type=%s handle=%d sec=%.3f tab=%ums bytes=%u "
+                                    "audio=%lldms\n",
                                     ev, type, ret,
                                     (g_pfnGetLen && ret >= 0) ? SafeGetLen(ret) : -1.0f,
-                                    BytesForId(ev), dur);
-                            PushTextExact(ev, g_subs[ev], dur, type, "sndreq");
+                                    SubDurLookup(ev), BytesForId(ev), dur);
+                            PushTextExact(ev, g_subs[ev], dur, type, "sndreq", true);
                         }
 #if SC1SUB_DUMP
                         else
@@ -2936,12 +3383,8 @@ static int __cdecl HookSendSoundRequest(void* a0, void* a1, void* a2, void* a3, 
 #endif
                         if (enabled)   // 该来源被关闭：不猜、不轮转
                         {
-                        // ===== 组头事件（row=0/1/2）：表里无键，引擎不直接告知抽中哪一句 =====
-                        // v10.6 三条路，从强到弱，见 SC1SUB_GROUP_ROTATE 的注释：
-                        //   ① Type→LastEvent→editorId（FindPlayedEventId，最准）
-                        //   ② payhead 行号（v10.5 已证恒定，降级为备份）
-                        //   ③ 实测时长 → 字节数 → 最近邻反查（subtitle_bytes.h）
-                        // 三条都失败 → 轮转兜底（SC1SUB_GROUP_ROTATE=1 时）。
+                        // 组头事件（row=0/1/2）求真实行号，从强到弱：
+                        //   ① LastEvent→editorId ② payhead ③ 时长→字节数反查 ④ 轮转兜底。
                         float sec = 0.0f;
                         float secEvt = 0.0f;
                         if (g_pfnGetLen && ret >= 0)
@@ -2949,8 +3392,7 @@ static int __cdecl HookSendSoundRequest(void* a0, void* a1, void* a2, void* a3, 
                             float v = SafeGetLen(ret);
                             if (v > 0.2f && v < 30.0f) sec = v;
                         }
-                        // 事件时长：a0 = 请求对象（§39：+4 类型 / +8 载荷）——最符合
-                        // fGetLengthSoundEvent 的入参约定（[+4]≤0xa 才继续）；a2 作备份。
+                        // fGetLengthSoundEvent：a0 最符合入参约定（+4 类型 / +8 载荷），a2 备份。
                         if (g_pfnGetLenEvt)
                         {
                             float v0 = SafeGetLenEvt(a0);
@@ -2968,11 +3410,11 @@ static int __cdecl HookSendSoundRequest(void* a0, void* a1, void* a2, void* a3, 
                         bool amb = false;
                         if (bytes) hitId = RowFromBytes(scene, bytes, &amb);
 
-                        // 路径 1（v10.6，最强）：Type→LastEvent→editorId = 真正抽中的子事件
+                        // 路径 1（最强）：Type→LastEvent→editorId = 真正抽中的子事件
                         uint32_t evtCnt = 0;
                         uint32_t evtId = FindPlayedEventId(scene, &evtCnt);
 
-                        // 路径 2：payhead（v10.5 已证恒定，仅作备份/诊断）
+                        // 路径 2：payhead（实测恒定，仅作备份/诊断）
                         uint32_t prow = 0, pscene = 0, pflags = 0;
                         bool hasPay = ReadPayhead(a2, &prow, &pscene, &pflags);
                         if (!evtId && hasPay && pscene == scene)
@@ -3000,7 +3442,7 @@ static int __cdecl HookSendSoundRequest(void* a0, void* a1, void* a2, void* a3, 
                         {
                             auto fit = g_subs.find(hitId);
                             PushText(hitId, fit->second, FinalDurMs(hitId, fit->second, -1),
-                                     true, false, type, "sndreq");
+                                     true, false, type, "sndreq", true);
                         }
                         else if (g_rotateFallback)
                         {
@@ -3018,7 +3460,7 @@ static int __cdecl HookSendSoundRequest(void* a0, void* a1, void* a2, void* a3, 
                                 auto fit = g_subs.find(fb);
                                 if (fit != g_subs.end())
                                     PushText(fb, fit->second, FinalDurMs(fb, fit->second, -1),
-                                             true, true, type, "sndreq");
+                                             true, true, type, "sndreq", true);
                             }
                         }
                         else
@@ -3037,16 +3479,8 @@ static int __cdecl HookSendSoundRequest(void* a0, void* a1, void* a2, void* a3, 
                 }
                 else
                 {
-                    // 【剧情对白，v11.6】**不再信任 a2[0]**。
-                    //
-                    // 2026-11-15 实测（训练关 0_0_2，dump_12 + 日志 4086–4216）：
-                    //   同一句台词会同时出现两个 ID ——
-                    //     SNDreq 的 a2[0]（低 16 位是**倒序镜像**：a2row + 真实行号 = 41）
-                    //     采样节点 NodeStart 的 editorId（真实字幕行号）
-                    //   把 a2[0] 当字幕行号 → 查到的是同一段对话的倒序（行 41/40 的训练场通信框
-                    //   台词被当成开场字幕显示，真正的开场句反而没出现）。
-                    // 所以剧情句一律以采样节点为准；这里只留一条带时间戳的轨迹日志，
-                    // 供以后核对「SND 请求时刻 vs 实际读音频时刻」。
+                    // 剧情对白不信任 a2[0]（低 16 位是倒序镜像），一律以采样节点为准；
+                    // 这里只留轨迹日志，供核对请求时刻与实际读音频时刻。
                     static int n = 0;
                     bool exact = (row >= 3) && g_subs.count(ev) && !IsPlaceholderText(g_subs[ev]);
                     if (n++ < 60)
@@ -3082,7 +3516,7 @@ static void EnsureSndHook()
             g_pfnGetLenEvt = (PFN_GetLenEvt)ge;
             Log("[HKS] fGetLengthSoundEvent = %p (事件时长探针)\n", ge);
         }
-        // v10.6：真实行号链路「最后播放事件 → editorId」
+        // 真实行号链路：最后播放事件 → editorId
         g_sndBase = (uintptr_t)m;
         if (void* gl = (void*)GetProcAddress(m, "SND_fn_hGetLastSoundEventOfSoundObjectType"))
             g_pfnGetLastEvt = (PFN_GetLastEvt)gl;
@@ -3092,8 +3526,7 @@ static void EnsureSndHook()
             (void*)g_pfnGetLastEvt, (void*)g_pfnEdId);
         Log("[HKS] lSendSoundRequest hooked %p  (subtitle id = a2[0])\n", fn);
 
-        // ===== v10.7：采样节点钩子（= 韩版 vEnterTrackingSample 的调用点）=====
-        // 只在这一版 SND 上挂（RVA + 签名双重校验），否则不挂，退回旧路径。
+        // 采样节点钩子：RVA + 签名双重校验，版本不符就不挂（退回旧路径）。
         g_sndBase2 = (uintptr_t)m;
         static const uint8_t sig[] = { SND_NODESTART_SIG };
         const uint8_t* at = (const uint8_t*)(g_sndBase2 + SND_NODESTART_RVA);
@@ -3172,6 +3605,7 @@ static DWORD WINAPI AttachThread(LPVOID)
         EnsurePresentHook();
         EnsureEchelonProbes();
         EnsureSndHook();
+        EnsureBinkHooks();
         if (g_origPresent && g_origSpeech && g_origSendReq) break;
         Sleep(50);
     }
@@ -3183,7 +3617,7 @@ static void DoInit()
     if (g_inited.exchange(true)) return;
     if (MH_Initialize() != MH_OK) { Log("[INI] MH fail\n"); return; }
     LoadConfig();                 // 必须在字体/绘制/组表之前：size/透明度/字体都来自它
-    LogCommitConfig(g_cfg.debugDump);   // debug 已知：开→落盘并回放缓存；关→丢弃
+    LogCommitConfig((g_cfg.debugMask & DBG_LOG) != 0);   // log 位：开→落盘回放，关→丢弃
     LoadSubtitleTable();
 #if SC1SUB_DUMP
     DumpInit();
@@ -3193,6 +3627,7 @@ static void DoInit()
     EnsurePresentHook();
     EnsureEchelonProbes();
     EnsureSndHook();
+    EnsureBinkHooks();
     EnsureIatHooks();
     CreateThread(nullptr, 0, AttachThread, nullptr, 0, nullptr);
     Log("[INI] done\n");
@@ -3204,8 +3639,8 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)
     if (reason == DLL_PROCESS_ATTACH)
     {
         g_hInst = h;                 // SelfDir()/dump/字体/YAML 都以它所在目录为基准
-        // v1.3.0：不在这里开文件——配置里的 debug 还没读出来，Log 先缓存
-        Log("=== SC1Subtitle v" ASI_VERSION " present+tex+wrap+80pct+kind+nodeauth+time+lang+guard ===\n");
+        // 不在这里开文件——配置的 debug 还没读出来，Log 先缓存
+        Log("=== SC1Subtitle v" ASI_VERSION " ===\n");
     }
     else if (reason == DLL_PROCESS_DETACH)
     {

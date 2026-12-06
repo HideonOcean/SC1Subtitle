@@ -1,47 +1,32 @@
-# ============================================================================
-# SC1Subtitle.asi 渲染参数
-# 位置：<游戏根>\system\SC1Subtitle\SC1Subtitle.yaml（与 SC1Subtitle.asi 同级的子目录）
-# 格式：key=value（# 之后是注释）；修改后下次启动游戏生效，无需重新编译。
-# ============================================================================
+# SC1Subtitle.asi 配置
+# 位置：<游戏>\system\SC1Subtitle\SC1Subtitle.yaml；相对路径以本文件所在目录为基准
+# 格式：[键]=值，`#` 后为注释；改完重启游戏生效
 
-# 字体文件：相对本文件所在目录（system/SC1Subtitle/）；
-# 也可以写绝对路径，或已安装字体的家族名。
-font=ChangBanDianSong-16-SC.ttf
+# ---------- 显示 ----------
+[font]=ChangBanDianSong-16-SC.ttf      # 默认=ChangBanDianSong-16-SC.ttf
+[line_height]=1.2                      # 默认=1.2（三条通道共用）
 
-# 字幕字号：480p 画布上的像素高（640x480 时就是 16）。
-# 实际字号 = 本值 × min(屏宽/640, 屏高/480)，再吸附到本值的整数倍。
-size=16
+# ---------- 主字幕（剧情 / NPC 非剧情对话）----------
+[size]=14                              # 默认=14（480p 字号）
+[background_transparency]=75           # 默认=75（黑底透明度 0-100）
+[linger]=1000                          # 默认=1000（音频结束后停留 ms）
+[talk]=true                            # 默认=true（AI 呼喝 / Talk 来源）
+[speech]=false                         # 默认=false（剧情对白 / Speech 来源）
+[unknown_as_talk]=true                 # 默认=true（无 Speech/Talk 标记按 Talk）
 
-# 黑底透明度：0 = 全黑不透明，100 = 完全透明。
-# 75 = 75% 透明（黑底只剩 25% 不透明度，约 alpha=64）。
-background_transparency=75
+# ---------- 呼喝框 ----------
+[bark_channel]=true                    # 默认=true（呼喝/通用对话单独一条通道）
+[bark_size]=12                         # 默认=12（480p 字号）
+[bark_transparency]=75                 # 默认=75（黑底透明度 0-100）
+[bark_linger]=500                      # 默认=500（音频时长后继续停留 ms）
+[bark_wrap]=*                          # 默认=*（文本两侧各加一次，空=不装饰）
 
-# 来源开关（native 1408 Talk / native 1407 Speech），互相独立。
-# Talk   = AI 呼喝 + 用 Talk 播放的剧情句（卡尔特工那段就是 Talk）→ 默认开
-# Speech = 走左上角通信框的剧情对白 → 默认关
-talk=true
-speech=false
-# 没有 Speech/Talk 标记的事件（AI 直接播放的本地语音）是否按 Talk 显示
-# true（默认）= 显示；false = 按 Speech 隐藏
-unknown_as_talk=true
+# ---------- 过场视频 ----------
+[video]=true                           # 默认=true；false=完全不接管视频（无钩子/无 SRT/无日志）
+[video_size]=14                        # 默认=14（480p 字号）
+[video_transparency]=75                # 默认=75（黑底透明度 0-100）
 
-
-# 字幕滞留：音频结束后，若没有触发其他字幕，再停留多久（毫秒）。默认 1000。
-linger=1000
-
-# 行高倍数（相对字体像素高）。默认 1.2。
-line_height=1.2
-
-# 调试产物：system\dump\ 下的 SC1Subtitle.log / dump.csv / 崩溃 dmp（每次启动清空）。
-# 列：字幕ID, 文本, 类型(speech/talk), 音频流+偏移（拿不到写 (NULL)）。
-debug=true
-
-
-# 读取探针：记录 LM0/SM0/SS0/SP0/ima/wav 的 ReadFile（文件+偏移+字节数，尽量带节点 ID）。
-# 用于追踪呼喝这类通用语音到底怎么被读取；不需要时改 false。
-readprobe=true
-
-
-# 读缓冲落盘：把 SM0/LM0/IMA/WAV 的 ReadFile 缓冲写到 dumpf\<文件名>_<偏移>_<大小>.bin。
-# 用于离线解析呼喝等预载音频的容器布局；最多 12 个文件、单个 ≤64MB。
-readdump=true
+# ---------- 调试 ----------
+[debug]=5                              # 位掩码：1=log 2=csv 4=dmp；默认=5（log+dmp）
+[readprobe]=false                      # 默认=false（音频读取探针）
+[readdump]=false                       # 默认=false（读缓冲落盘）

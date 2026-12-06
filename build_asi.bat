@@ -12,6 +12,9 @@ set "PATH=%OUT%;%PATH%"
 
 set "INC=/I"%MSVC%\include" /I"%MHINC%" /I"%MHSRC%" /I"%SDK%\Include\10.0.26100.0\ucrt" /I"%SDK%\Include\10.0.26100.0\shared" /I"%SDK%\Include\10.0.26100.0\um""
 
+rem Regenerate subtitle duration table (index.csv -> subtitle_dur.h)
+python "..\..\script\audio\gen_subtitle_dur.py"
+
 "%OUT%\cl.exe" /nologo /utf-8 /TC /c /O1 /GF /Gy /MT %INC% "%MHSRC%\buffer.c" "%MHSRC%\hook.c" "%MHSRC%\trampoline.c" "%MHSRC%\hde\hde32.c" "%MHSRC%\hde\hde64.c"
 "%OUT%\cl.exe" /nologo /utf-8 /TP /c /O1 /GF /Gy /MT %INC% SC1Subtitle.cpp
 "%OUT%\link.exe" /nologo /dll /out:SC1Subtitle.asi /export:InitializeASI ^
